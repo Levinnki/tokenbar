@@ -68,6 +68,7 @@ struct DayPoint: Identifiable {
     private var lastFetch = Date.distantPast
     private var useBackup = false
     private var retry: Task<Void, Never>?
+    private var feedTask: Task<Void, Never>?
     private var lastTrim = ""
     @Published var loading = false
     @Published var checking = false
@@ -79,6 +80,19 @@ struct DayPoint: Identifiable {
     @Published var showTotal: Bool {
         didSet { UserDefaults.standard.set(showTotal, forKey: "showTotal"); updateStatus?() }
     }
+    @Published var localOnly: Bool {
+        didSet {
+            guard localOnly != oldValue else { return }
+            UserDefaults.standard.set(localOnly, forKey: "localOnly")
+            retry?.cancel()
+            feedTask?.cancel()
+            fetching = false
+            connection = ConnectionHealth()
+            updateStatus?()
+            if !localOnly { refresh(manual: true) }
+        }
+    }
+    @Published private(set) var agyInstalled = FileManager.default.isExecutableFile(atPath: agyExecutable.path)
     @Published var budget: Double
     @Published var price: Double
     var updateStatus: (() -> Void)?
@@ -97,6 +111,7 @@ struct DayPoint: Identifiable {
             inbox = saved
         }
         showTotal = (defaults.object(forKey: "showTotal") as? Bool) ?? true
+        localOnly = defaults.bool(forKey: "localOnly")
         budget = defaults.double(forKey: "budget") > 0 ? defaults.double(forKey: "budget") : 3000
         price = defaults.double(forKey: "price") > 0 ? defaults.double(forKey: "price") : 15
         if let data = defaults.data(forKey: "agyWeekly"),
@@ -145,15 +160,15 @@ struct DayPoint: Identifiable {
         var next: Theme { switch self { case .system: return .day; case .day: return .night; case .night: return .system } }
     }
 
-    var offline: Bool { !connection.blocked.isEmpty }
+    var feedFailed: Bool { Channel.allCases.contains { connection.attempts[$0.name] != nil } }
+    var usingCachedAGY: Bool { localOnly || !agyInstalled || connection.attempts[Self.quotaKey] != nil }
+    var failedSources: String { connection.blocked.joined(separator: "、") }
     var inFlight: Bool { checking || fetching }
 
     func openInbox() {
         page = .inbox
-        if !offline {
-            for item in inbox.items { inbox.markRead(item.id) }
-            saveInbox()
-        }
+        for item in inbox.items { inbox.markRead(item.id) }
+        saveInbox()
     }
 
     private func saveInbox() {
@@ -188,6 +203,7 @@ struct DayPoint: Identifiable {
             inbox.update([], now: now)
             saveInbox()
         }
+        guard !localOnly else { return }
         if !checking && (manual || now.timeIntervalSince(lastCheck) >= 900) { fetchQuota() }
         if !fetching && (manual || now.timeIntervalSince(lastFetch) >= 299) { fetchNews(Channel.allCases) }
     }
@@ -195,12 +211,19 @@ struct DayPoint: Identifiable {
     private static let quotaKey = "AGY 额度"
 
     private func fetchQuota() {
-        checking = true
         lastCheck = Date()
+        agyInstalled = FileManager.default.isExecutableFile(atPath: agyExecutable.path)
+        guard agyInstalled else {
+            connection.record(Self.quotaKey, success: true)
+            finishRefresh()
+            return
+        }
+        checking = true
         DispatchQueue.global(qos: .utility).async {
             let result = try? requestAgyQuotas()
             DispatchQueue.main.async {
                 self.checking = false
+                guard !self.localOnly else { return }
                 if let result {
                     self.weekly = result
                     UserDefaults.standard.set(try? JSONEncoder().encode(result), forKey: "agyWeekly")
@@ -215,8 +238,9 @@ struct DayPoint: Identifiable {
         fetching = true
         if channels.count == Channel.allCases.count { lastFetch = Date() }
         let backup = useBackup
-        Task {
+        feedTask = Task {
             let result = await FeedClient.fetch(channels, backup: backup)
+            guard !Task.isCancelled else { return }
             fetching = false
             useBackup = !result.failed.isEmpty && !backup
             for channel in channels {
@@ -227,12 +251,13 @@ struct DayPoint: Identifiable {
                 UserDefaults.standard.set(lastFeedSuccess, forKey: "feedDate")
             }
             inbox.update(result.posts, now: Date())
-            if page == .inbox && !offline { openInbox() } else { saveInbox() }
+            if page == .inbox { openInbox() } else { saveInbox() }
             finishRefresh()
         }
     }
 
     func reconnect() {
+        guard !localOnly else { return }
         retry?.cancel()
         retry = nil
         if !checking && connection.attempts[Self.quotaKey] != nil { fetchQuota() }
@@ -245,7 +270,7 @@ struct DayPoint: Identifiable {
         guard !inFlight else { return }
         retry?.cancel()
         guard connection.highest > 0 else { return }
-        let delay: UInt64 = offline ? 60 : 15
+        let delay: UInt64 = connection.blocked.isEmpty ? 15 : 60
         retry = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) }
             catch { return }

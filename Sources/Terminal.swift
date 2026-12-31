@@ -37,25 +37,10 @@ struct DashboardView: View {
     }
     private var history: Bool { model.selected != nil }
 
+    private var still: Bool { reduceMotion || model.localOnly }
+
     var body: some View {
-        ZStack {
-            if model.offline {
-                // Filter the whole underlying panel in a single pass. Redact
-                // text as well, so no stale amounts leak on a filter fallback.
-                Canvas { context, size in
-                    guard let layer = context.resolveSymbol(id: 0) else { return }
-                    context.addFilter(.blur(radius: 8))
-                    context.draw(layer, at: CGPoint(x:size.width/2, y:size.height/2))
-                } symbols: {
-                    panel.disabled(true).redacted(reason:.placeholder).tag(0)
-                }
-                .frame(width:454, height:632).opacity(0.65)
-                .allowsHitTesting(false).accessibilityHidden(true)
-                errorPanel
-            } else {
-                panel
-            }
-        }.background(p.base)
+        panel.background(p.base)
             .foregroundStyle(p.ink).font(mono(12))
             .tint(p.ink)
             .environment(\.colorScheme, p.night ? .dark : .light)
@@ -91,8 +76,8 @@ struct DashboardView: View {
     private var top: some View {
         HStack(spacing: 4) {
             if model.page == .usage {
-                TimelineView(.periodic(from: .now, by: reduceMotion || model.panelOpened == nil || model.offline ? 3600 : 0.75)) { context in
-                    Text(logoFrame(Int(context.date.timeIntervalSince1970 / 0.75), reducedMotion: reduceMotion))
+                TimelineView(.periodic(from: .now, by: still || model.panelOpened == nil ? 3600 : 0.75)) { context in
+                    Text(logoFrame(Int(context.date.timeIntervalSince1970 / 0.75), reducedMotion: still))
                         .font(mono(15,.bold)).foregroundStyle(p.ink).accessibilityHidden(true)
                 }
                 Text("TOKENBAR").tracking(1.25).font(mono(15, .heavy))
@@ -110,7 +95,7 @@ struct DashboardView: View {
             if model.loading || model.inFlight {
                 ProgressView().controlSize(.small).frame(width: 26, height: 25).accessibilityLabel("正在刷新")
             } else {
-                Key(symbol: "arrow.clockwise", hint: "刷新用量、额度和公告") { model.refresh(manual: true) }
+                Key(symbol: "arrow.clockwise", hint: model.localOnly ? "刷新本机用量" : "刷新用量、额度和公告") { model.refresh(manual: true) }
             }
             if model.page != .preferences {
                 Key(symbol: "slider.horizontal.3", hint: "设置") { model.page = .preferences }
@@ -136,7 +121,7 @@ struct DashboardView: View {
                 }.frame(width:162, alignment:.leading)
                 Spacer(minLength: 0)
                 FlockView(ink:p.ink, opened:model.panelOpened,
-                          motion:!reduceMotion && !model.offline)
+                          motion: !still)
             }
             let days = model.days
             let maxValue = Double(max(1, days.map(\.count).max() ?? 0))
@@ -178,7 +163,8 @@ struct DashboardView: View {
                         Spacer(minLength:0)
                         if unread > 0 { Text("\(unread) 条未读").fontWeight(.semibold) }
                     } else {
-                        Text(model.lastFeedSuccess == nil ? "检查公告中…" : "暂无新的重置预告")
+                        Text(model.localOnly ? "已暂停 · 查看缓存" :
+                             (model.fetching ? "检查公告中…" : (model.feedFailed ? "同步失败 · 查看缓存" : "暂无新的重置预告")))
                     }
                 }.font(mono(10.5)).opacity(unread > 0 ? 1 : 0.76)
             }
@@ -235,9 +221,10 @@ struct DashboardView: View {
         VStack(spacing: 9) {
             section(history ? "当前周额度剩余" : "周额度剩余", "常规重置 · 本地时间")
             if model.weekly.isEmpty {
-                quotaRow(nil, model.checking ? "AGY · 查询中" : "AGY · 未获取")
+                quotaRow(nil, model.localOnly ? "AGY · 已暂停" : (!model.agyInstalled ? "AGY · 未安装" :
+                              (model.checking ? "AGY · 查询中" : "AGY · 未获取")))
             } else {
-                ForEach(model.weekly.prefix(2), id: \.name) { item in quotaRow(item, item.name) }
+                ForEach(model.weekly.prefix(2), id: \.name) { item in quotaRow(item, item.name + (model.usingCachedAGY ? " · 缓存" : "")) }
             }
             quotaRow(data.codex, "GPT · Codex", source: .codex)
         }
@@ -283,7 +270,14 @@ struct DashboardView: View {
 
     private func footer(_ data: Readout) -> some View {
         HStack(spacing: 5) {
-            if model.connection.highest != 0 {
+            if model.localOnly {
+                Text("仅本机 · " + Format.date(data.updated, "HH:mm") + " 更新")
+            } else if !model.failedSources.isEmpty {
+                Text("刷新失败 · " + model.failedSources).lineLimit(1).help(model.failedSources)
+                Spacer()
+                Button(model.inFlight ? "正在重试…" : "[ 重试 ]") { model.reconnect() }
+                    .buttonStyle(.plain).disabled(model.inFlight).foregroundStyle(p.ink)
+            } else if model.connection.highest != 0 {
                 Text("! 连接失败 \(model.connection.highest)/3 · \(model.inFlight ? "正在重试" : "等待重试")").foregroundStyle(p.ink)
             } else if !data.issues.isEmpty {
                 Text(data.issues.joined(separator:"，")).lineLimit(1).foregroundStyle(p.ink)
@@ -291,8 +285,9 @@ struct DashboardView: View {
                 Text("· " + Format.date(data.updated,"HH:mm") + " 更新")
             }
             Spacer()
-            Text("含缓存 / 周一开始")
+            if model.failedSources.isEmpty { Text("含缓存 / 周一开始") }
         }.foregroundStyle(p.soft).font(mono(10.5)).padding(.top, 1)
+            .help(data.issues.joined(separator: "，"))
     }
 
     private var inbox: some View {
@@ -349,14 +344,17 @@ struct DashboardView: View {
                     Text(source.provider == "codex" ? "GPT" : "AGY").foregroundStyle(p.soft)
                     Link("@\(source.handle) ↗", destination:source.profile).foregroundStyle(p.ink)
                     Spacer()
-                    if let failures = model.connection.attempts[source.name] {
+                    if model.localOnly {
+                        Text("暂停").foregroundStyle(p.soft)
+                    } else if let failures = model.connection.attempts[source.name] {
                         Text("重试 \(failures)/3").foregroundStyle(p.ink)
                     } else {
                         Text(source.name).foregroundStyle(p.soft)
                     }
                 }
             }
-            Text("每 5 分钟检查公开 RSS 镜像，可能延迟或漏报。日期按发帖时的太平洋时间推算，实际生效以原帖和账户为准。常规周重置独立显示。")
+            Text(model.localOnly ? "仅本机模式下只显示已缓存的公告。打开原帖会在浏览器中访问 X。" :
+                 "每 5 分钟检查公开 RSS 镜像，可能延迟或漏报。日期按发帖时的太平洋时间推算，实际生效以原帖和账户为准。常规周重置独立显示。")
                 .foregroundStyle(p.soft).font(mono(11)).fixedSize(horizontal:false,vertical:true)
         }
     }
@@ -382,32 +380,8 @@ struct DashboardView: View {
 
     private var preferences: some View {
         VStack(alignment: .leading, spacing: 13) {
-            section("外观", "DISPLAY", mark:"::")
-            Picker("外观", selection: $model.theme) {
-                ForEach(Dashboard.Theme.allCases, id:\.self) { theme in Text(theme.rawValue).tag(theme) }
-            }.labelsHidden().pickerStyle(.segmented)
-            option("菜单栏显示今日用量", $model.showTotal)
-            option("登录 Mac 时自动启动", Binding(get: { model.service == .enabled || model.service == .requiresApproval },
-                set: { model.launchAtLogin($0) }))
-            if model.service == .requiresApproval {
-                Button("打开系统设置，允许登录项") { SMAppService.openSystemSettingsLoginItems() }
-            }
-            if !model.warning.isEmpty { Text(model.warning).foregroundStyle(p.ink) }
-            section("火山网关", "BUDGET", mark:"++")
-            HStack {
-                Text("每月预算（元）")
-                Spacer()
-                TextField("3000", text:$model.monthly).frame(width: 112).multilineTextAlignment(.trailing)
-            }
-            HStack {
-                Text("每亿 token 单价（元）")
-                Spacer()
-                TextField("15", text:$model.perYi).frame(width: 112).multilineTextAlignment(.trailing)
-            }
-            if let (amount, rate) = values {
-                Text("每月约 \(Format.token(Int64(amount * 100_000_000 / rate))) tokens。每月 1 日按本地时间重置余额。")
-                    .foregroundStyle(p.soft)
-            } else { Text("请输入 0.01 到 1 亿之间的数字。").foregroundStyle(p.ink) }
+            displayOptions
+            budgetOptions
             section("统计与提醒", "INFO")
             Text("本机用量每分钟更新，含缓存。点日期或柱形回看历史，悬停查看精确数值。AGY 统计终端及 T3，会话缺计数时按回复长度估算。GPT 统计本机 Codex。火山只计 OpenCode 的 volcengine。")
             Text("AGY 每 15 分钟查询一次账户额度，GPT 取最新本地记录。X 预告每 5 分钟检查一次。出现 [!] 时点开公告查看，额外重置不会改动常规重置日期。")
@@ -436,24 +410,40 @@ struct DashboardView: View {
         }
     }
 
-    private var errorPanel: some View {
-        VStack(spacing: 15) {
-            Text("[ ERR // OFFLINE ]").font(mono(15,.bold)).tracking(1).foregroundStyle(p.ink)
-            Text("网络连接失败").font(mono(18,.heavy))
-            Text("\(model.connection.blocked.joined(separator:"、")) 连续 3 次刷新失败。\n请检查网络或稍后重试。")
-                .foregroundStyle(p.soft).multilineTextAlignment(.center).fixedSize(horizontal:false,vertical:true)
-            Button { model.reconnect() } label: {
-                Text(model.inFlight ? "正在连接…" : "[ 重新连接 ]").font(mono(13,.bold))
-                    .frame(maxWidth:.infinity).padding(.vertical,10).foregroundStyle(p.base)
-                    .background(p.ink, in: Rectangle())
-            }.buttonStyle(.plain).disabled(model.inFlight)
+    private var displayOptions: some View {
+        Group {
+            section("外观", "DISPLAY", mark:"::")
+            Picker("外观", selection: $model.theme) {
+                ForEach(Dashboard.Theme.allCases, id:\.self) { theme in Text(theme.rawValue).tag(theme) }
+            }.labelsHidden().pickerStyle(.segmented)
+            option("仅本机模式（暂停 AGY 查询、公告和动画）", $model.localOnly)
+            option("菜单栏显示今日用量", $model.showTotal)
+            option("登录 Mac 时自动启动", Binding(get: { model.service == .enabled || model.service == .requiresApproval },
+                set: { model.launchAtLogin($0) }))
+            if model.service == .requiresApproval {
+                Button("打开系统设置，允许登录项") { SMAppService.openSystemSettingsLoginItems() }
+            }
+            if !model.warning.isEmpty { Text(model.warning).foregroundStyle(p.ink) }
+        }
+    }
+
+    private var budgetOptions: some View {
+        Group {
+            section("火山网关", "BUDGET", mark:"++")
             HStack {
-                Text("每分钟自动重试").foregroundStyle(p.soft)
+                Text("每月预算（元）")
                 Spacer()
-                Button("[ 退出 ]") { NSApp.terminate(nil) }.buttonStyle(.plain)
-            }.font(mono(11))
-        }.padding(22).frame(width: 292).background(p.base, in: Rectangle())
-            .overlay(Rectangle().stroke(p.line, lineWidth:1))
-            .shadow(color:.black.opacity(0.09), radius:14, y:5)
+                TextField("3000", text:$model.monthly).frame(width: 112).multilineTextAlignment(.trailing)
+            }
+            HStack {
+                Text("每亿 token 单价（元）")
+                Spacer()
+                TextField("15", text:$model.perYi).frame(width: 112).multilineTextAlignment(.trailing)
+            }
+            if let (amount, rate) = values {
+                Text("每月约 \(Format.token(Int64(amount * 100_000_000 / rate))) tokens。每月 1 日按本地时间重置余额。")
+                    .foregroundStyle(p.soft)
+            } else { Text("请输入 0.01 到 1 亿之间的数字。").foregroundStyle(p.ink) }
+        }
     }
 }

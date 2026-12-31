@@ -232,9 +232,11 @@ func agyQuotas(_ data: Data, checked: Date) throws -> [Quota] {
     return quotas
 }
 
+let agyExecutable = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy")
+
 func requestAgyQuotas() throws -> [Quota] {
     let process = Process()
-    process.executableURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy")
+    process.executableURL = agyExecutable
     process.arguments = ["usage", "--json"]
     let pipe = Pipe()
     process.standardOutput = pipe
