@@ -1,14 +1,16 @@
 import AppKit
 import SwiftUI
 import ServiceManagement
+import UserNotifications
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private let model = Dashboard()
     private let popover = NSPopover()
     private var status: NSStatusItem!
     private var timer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
         if CommandLine.arguments.contains("--local-only") { model.localOnly = true }
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = status.button {
@@ -37,6 +39,11 @@ import ServiceManagement
                          name: NSWorkspace.didWakeNotification, object: nil)
     }
 
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                             withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .list, .sound])
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !popover.isShown { showPanel() }
         return true
@@ -44,19 +51,29 @@ import ServiceManagement
 
     private func displayStatus() {
         guard let button = status.button else { return }
-        let today = model.report(at: Date())
+        let now = Date()
+        let today = model.report(at: now)
         let ready = model.readout.map { $0.missing.count < 3 } ?? false
         let partial = !(model.readout?.issues.isEmpty ?? true)
         let title = ready ? (partial ? "≈" : "") + Format.token(today.total.day) : (model.loading ? "…" : "—")
         let unread = model.inbox.unread
         let indicator = unread > 0 ? "!" : (model.failedSources.isEmpty ? "" : "?")
-        button.title = "[=]" + indicator + (model.showTotal ? " " + title : "")
+        let windows = (model.readout?.codex ?? []).filter { $0.current(at: now) }
+        let balances = windows.map { quota in
+            let label = quota.windowMinutes == 300 ? "5h" : "周"
+            return label + (quota.stale(at: now) ? "≈" : " ") + Format.percent(quota.remaining)
+        }
+        let suffix = model.showCodex ? " " + (balances.isEmpty ? "CX —" : balances.joined(separator: "  ")) : ""
+        button.title = "[=]" + indicator + (model.showTotal ? " " + title : "") + suffix
         let reminder = unread > 0 ? " · " + String(unread) + " 条未读重置公告" : ""
         let mode = model.localOnly ? "\n仅本机模式" :
             (model.failedSources.isEmpty ? "" : "\n刷新失败 · " + model.failedSources)
+        let resets = zip(windows, balances).map { quota, balance in
+            "\nCodex " + balance + (quota.countdown(at: now).map { " · " + $0 + " 后重置" } ?? "")
+        }.joined()
         button.toolTip = "TokenBar · 今日 " + title + " tokens" + reminder + "\n" +
             Source.allCases.map { $0.title + "  " + (model.readout?.missing.contains($0) == false ? Format.token(today.counts($0).day) : "—") }
-                .joined(separator: "    ") + mode
+                .joined(separator: "    ") + resets + mode
         button.setAccessibilityLabel(button.toolTip)
     }
 
@@ -128,7 +145,7 @@ import ServiceManagement
             let announcements: [ResetNotice]
         }
         let details = Details(at: data.updated, report: model.report(at: data.updated),
-                              limits: (model.weekly + [data.codex].compactMap { $0 }), warnings: data.issues, announcements: model.inbox.items.map(\.notice))
+                              limits: model.weekly + data.codex, warnings: data.issues, announcements: model.inbox.items.map(\.notice))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601

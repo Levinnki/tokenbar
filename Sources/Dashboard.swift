@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import ServiceManagement
+import UserNotifications
 
 extension Source {
     var title: String {
@@ -77,8 +78,14 @@ struct DayPoint: Identifiable {
     @Published var perYi = ""
     @Published var service = SMAppService.mainApp.status
     @Published var warning = ""
+    @Published private(set) var reminderMinimum = UserDefaults.standard.object(forKey: "codexReminderMinimum") as? Int ?? -1
+    @Published private(set) var reminderMessage = ""
+    private var sendingReminder = false
     @Published var showTotal: Bool {
         didSet { UserDefaults.standard.set(showTotal, forKey: "showTotal"); updateStatus?() }
+    }
+    @Published var showCodex = UserDefaults.standard.bool(forKey: "showCodex") {
+        didSet { UserDefaults.standard.set(showCodex, forKey: "showCodex"); updateStatus?() }
     }
     @Published var localOnly: Bool {
         didSet {
@@ -185,6 +192,59 @@ struct DayPoint: Identifiable {
         service = SMAppService.mainApp.status
     }
 
+    func setReminderMinimum(_ value: Int) {
+        reminderMinimum = value
+        reminderMessage = ""
+        UserDefaults.standard.set(value, forKey: "codexReminderMinimum")
+        guard value >= 0 else { return }
+        Task {
+            let granted = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            guard reminderMinimum == value else { return }
+            guard granted == true else {
+                setReminderMinimum(-1)
+                reminderMessage = "未获通知权限，请在系统设置中允许 TokenBar 通知。"
+                return
+            }
+            checkReminders()
+        }
+    }
+
+    private func checkReminders() {
+        guard reminderMinimum >= 0, !sendingReminder, let quotas = readout?.codex else { return }
+        let now = Date()
+        let minimum = reminderMinimum
+        let defaults = UserDefaults.standard
+        var sent = defaults.dictionary(forKey: "codexRemindersSent") as? [String: Date] ?? [:]
+        let due = CodexReminder.due(in: quotas, minimum: minimum, now: now, sent: sent)
+        guard !due.isEmpty else { return }
+        sendingReminder = true
+        Task {
+            defer { sendingReminder = false }
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            guard reminderMinimum == minimum else { return }
+            guard settings.authorizationStatus == .authorized else {
+                reminderMessage = "请在系统设置中允许 TokenBar 通知。"
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = quotas.contains { $0.stale(at: now) } ? "Codex 即将重置 · 旧快照，请核对" : "Codex 即将重置"
+            content.body = due.map {
+                "\($0.quota.windowTitle)额度余 \(Format.percent($0.quota.remaining)) · \(Format.date($0.reset, "M/d HH:mm")) 重置"
+            }.joined(separator: "\n")
+            content.sound = .default
+            let identifier = "codex-" + due.map { $0.key + "-" + String($0.reset.timeIntervalSince1970) }.joined(separator: "-")
+            do {
+                try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+                for reminder in due { sent[reminder.key] = reminder.reset }
+                defaults.set(sent, forKey: "codexRemindersSent")
+                reminderMessage = ""
+            } catch {
+                reminderMessage = "通知发送失败，将在下次刷新时重试。"
+            }
+        }
+    }
+
     func refresh(manual: Bool = false) {
         if !loading {
             loading = true
@@ -194,6 +254,7 @@ struct DayPoint: Identifiable {
                     self.readout = result
                     self.loading = false
                     self.updateStatus?()
+                    self.checkReminders()
                 }
             }
         }

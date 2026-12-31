@@ -48,7 +48,7 @@ struct DashboardView: View {
     }
 
     private var panel: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             top
             switch model.page {
             case .usage:
@@ -218,29 +218,39 @@ struct DashboardView: View {
     }
 
     private func limits(_ data: Readout) -> some View {
-        VStack(spacing: 9) {
-            section(history ? "当前周额度剩余" : "周额度剩余", "常规重置 · 本地时间")
+        let now = Date()
+        return VStack(spacing: 7) {
+            section(history ? "当前账户剩余" : "账户剩余", "距重置  /  本地时间")
             if model.weekly.isEmpty {
                 quotaRow(nil, model.localOnly ? "AGY · 已暂停" : (!model.agyInstalled ? "AGY · 未安装" :
-                              (model.checking ? "AGY · 查询中" : "AGY · 未获取")))
+                              (model.checking ? "AGY · 查询中" : "AGY · 未获取")), at: now)
             } else {
-                ForEach(model.weekly.prefix(2), id: \.name) { item in quotaRow(item, item.name + (model.usingCachedAGY ? " · 缓存" : "")) }
+                ForEach(model.weekly.prefix(2), id: \.name) { item in
+                    quotaRow(item, (model.usingCachedAGY ? "缓存 · " : "") + item.name, at: now)
+                }
             }
-            quotaRow(data.codex, "GPT · Codex", source: .codex)
+            if data.codex.isEmpty {
+                quotaRow(nil, "Codex · 暂无快照", at: now, source: .codex)
+            }
+            ForEach(data.codex, id: \.name) { item in
+                let old = item.current(at: now) && item.stale(at: now)
+                quotaRow(item, "Codex · " + item.windowTitle + (old ? " · 旧" : ""), at: now, source: .codex)
+            }
         }
     }
 
-    private func quotaRow(_ q: Quota?, _ name: String, source: Source = .agy) -> some View {
-        let now = q?.current(at: Date()) == true ? q : nil
+    private func quotaRow(_ q: Quota?, _ name: String, at now: Date, source: Source = .agy) -> some View {
+        let active = q?.current(at: now) == true ? q : nil
         return HStack(spacing: 5) {
             Text(name).font(mono(11.2,.medium)).lineLimit(1).minimumScaleFactor(0.76)
-                .frame(width: 130, alignment: .leading)
-            CharacterMeter(value: now?.remaining ?? 0, columns: 40, source:source, ink:p.ink, accent:p.ink)
+                .frame(width: 122, alignment: .leading).truncationMode(.middle)
+            CharacterMeter(value: active?.remaining ?? 0, columns: 26, source:source, ink:p.ink, accent:p.ink)
                 .frame(height: 13)
-            Text(now.map { Format.percent($0.remaining) } ?? "—").font(mono(12,.bold)).frame(width:37, alignment:.trailing)
-            Text(now?.reset.map { Format.date($0, "M/d HH:mm") } ?? (q != nil && now == nil ? "待更新" : "—"))
+            Text(active.map { Format.percent($0.remaining) } ?? "—").font(mono(12,.bold)).frame(width:37, alignment:.trailing)
+            Text(active?.countdown(at: now) ?? "—").font(mono(11)).frame(width: 54, alignment: .trailing)
+            Text(active?.reset.map { Format.date($0, "M/d HH:mm") } ?? (q != nil && active == nil ? "待更新" : "—"))
                 .frame(width: 79, alignment: .trailing).font(mono(11)).foregroundStyle(p.soft)
-        }.help(q.map { "上次读取 " + Format.date($0.checked,"M/d HH:mm") } ?? "暂无周额度")
+        }.help(q.map { $0.name + " · 快照 " + Format.date($0.checked,"M/d HH:mm") } ?? "暂无额度快照")
     }
 
     private func budget(_ r: Report, _ data: Readout) -> some View {
@@ -379,12 +389,12 @@ struct DashboardView: View {
     }
 
     private var preferences: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        VStack(alignment: .leading, spacing: 11) {
             displayOptions
+            reminderOptions
             budgetOptions
             section("统计与提醒", "INFO")
-            Text("本机用量每分钟更新，含缓存。点日期或柱形回看历史，悬停查看精确数值。AGY 统计终端及 T3，会话缺计数时按回复长度估算。GPT 统计本机 Codex。火山只计 OpenCode 的 volcengine。")
-            Text("AGY 每 15 分钟查询一次账户额度，GPT 取最新本地记录。X 预告每 5 分钟检查一次。出现 [!] 时点开公告查看，额外重置不会改动常规重置日期。")
+            Text("本机用量每分钟更新，含缓存。点日期或柱形回看历史，悬停查看精确数值。联网时每 15 分钟查询 AGY 额度，每 5 分钟检查 X 公告。额外公告不会改动账户重置时间。")
             Spacer(minLength:0)
             HStack {
                 Button("[ 退出 TokenBar ]") { NSApp.terminate(nil) }.buttonStyle(.plain)
@@ -410,6 +420,24 @@ struct DashboardView: View {
         }
     }
 
+    private var reminderOptions: some View {
+        Group {
+            section("Codex 重置提醒", "本机通知")
+            HStack {
+                Text("所有有效额度均剩余")
+                Spacer()
+                Picker("各有效窗口剩余比例", selection: Binding(get: { model.reminderMinimum },
+                                                          set: { model.setReminderMinimum($0) })) {
+                    Text("关闭").tag(-1)
+                    Text("不限").tag(0)
+                    ForEach(1...10, id: \.self) { n in Text("至少 \(n * 10)%").tag(n * 10) }
+                }.labelsHidden().frame(width: 112)
+            }
+            Text(model.reminderMessage.isEmpty ? "周额度提前 24、6、1 小时提醒，5 小时额度提前 1 小时。仅本机模式下也可用。" : model.reminderMessage)
+                .foregroundStyle(p.soft).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var displayOptions: some View {
         Group {
             section("外观", "DISPLAY", mark:"::")
@@ -418,6 +446,7 @@ struct DashboardView: View {
             }.labelsHidden().pickerStyle(.segmented)
             option("仅本机模式（暂停 AGY 查询、公告和动画）", $model.localOnly)
             option("菜单栏显示今日用量", $model.showTotal)
+            option("菜单栏显示 Codex 剩余额度", $model.showCodex)
             option("登录 Mac 时自动启动", Binding(get: { model.service == .enabled || model.service == .requiresApproval },
                 set: { model.launchAtLogin($0) }))
             if model.service == .requiresApproval {

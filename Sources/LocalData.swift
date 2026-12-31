@@ -6,16 +6,17 @@ struct Quota: Codable {
     let remaining: Double
     let reset: Date?
     let checked: Date
+    var windowMinutes: Int?
 
     func current(at now: Date) -> Bool {
         if let reset { return reset > now }
-        return now.timeIntervalSince(checked) < 7 * 86400
+        return now.timeIntervalSince(checked) < Double(windowMinutes ?? 10080) * 60
     }
 }
 
 struct Readout {
     var samples: [Sample] = []
-    var codex: Quota?
+    var codex: [Quota] = []
     var issues: [String] = []
     var missing = Set<Source>()
     var updated = Date()
@@ -148,6 +149,19 @@ private struct CodexEvent: Decodable {
             let limit_id: String?
             let primary: Window?
             let secondary: Window?
+
+            // Keep both windows from one event, even when their order changes.
+            func snapshot(at date: Date) -> [Quota] {
+                let windows = [primary, secondary].compactMap { $0 }
+                return [10080, 300].compactMap { minutes in
+                    guard let window = windows.first(where: { $0.window_minutes == minutes }),
+                          let used = window.used_percent, (0...100).contains(used) else { return nil }
+                    return Quota(name: minutes == 10080 ? "GPT · Codex" : "GPT · Codex 5h",
+                                 remaining: (100 - used) / 100,
+                                 reset: window.resets_at.map(Date.init(timeIntervalSince1970:)),
+                                 checked: date, windowMinutes: minutes)
+                }
+            }
         }
         let type: String
         let info: Info?
@@ -161,20 +175,17 @@ private struct CodexEvent: Decodable {
 private final class Rollout {
     let decoder = JSONDecoder()
     var previous: Int64?
-    var quota: Quota?
+    var quotas: [Quota] = []
     var samples: [Sample] = []
 
     func consume(_ line: Data) {
         guard let event = try? decoder.decode(CodexEvent.self, from: line),
               event.type == "event_msg", event.payload.type == "token_count",
               let at = isoDate(event.timestamp) else { return }
-        if let limits = event.payload.rate_limits, (limits.limit_id ?? "codex") == "codex" {
-            for window in [limits.primary, limits.secondary].compactMap({ $0 }) {
-                guard window.window_minutes == 10080, let used = window.used_percent,
-                      (0...100).contains(used), at >= (quota?.checked ?? .distantPast) else { continue }
-                quota = Quota(name: "GPT · Codex", remaining: 1 - used / 100,
-                              reset: window.resets_at.map(Date.init(timeIntervalSince1970:)), checked: at)
-            }
+        if let limits = event.payload.rate_limits, (limits.limit_id ?? "codex") == "codex",
+           at >= (quotas.first?.checked ?? .distantPast) {
+            let snapshot = limits.snapshot(at: at)
+            if !snapshot.isEmpty { quotas = snapshot }
         }
         guard let info = event.payload.info else { return }
         let cumulative = info.total_token_usage?.total_tokens
@@ -190,7 +201,7 @@ private final class Rollout {
     }
 }
 
-func codexSamples(_ url: URL) throws -> ([Sample], Quota?) {
+func codexSamples(_ url: URL) throws -> ([Sample], [Quota]) {
     let reader = Rollout()
     let ok = readTokenLines(url.path, url.pathExtension == "zst" ? 1 : 0,
                             Unmanaged.passUnretained(reader).toOpaque()) { ctx, bytes, size in
@@ -198,7 +209,7 @@ func codexSamples(_ url: URL) throws -> ([Sample], Quota?) {
         Unmanaged<Rollout>.fromOpaque(ctx).takeUnretainedValue().consume(Data(bytes: bytes, count: size))
     }
     guard ok == 1 else { throw ReadFailure.log }
-    return (reader.samples, reader.quota)
+    return (reader.samples, reader.quotas)
 }
 
 func agyQuotas(_ data: Data, checked: Date) throws -> [Quota] {
@@ -289,7 +300,7 @@ final class MeterReader: @unchecked Sendable {
     private struct Cached {
         let stamp: [Stamp]
         let samples: [Sample]
-        let quota: Quota?
+        let quotas: [Quota]
     }
     private var cache: [URL: Cached] = [:]
     private let fm = FileManager.default
@@ -343,18 +354,18 @@ final class MeterReader: @unchecked Sendable {
                     let entry: Cached
                     if let old = cache[url], old.stamp == stamp { entry = old }
                     else {
-                        let rows: ([Sample], Quota?)
+                        let rows: ([Sample], [Quota])
                         switch source {
                         case .codex: rows = try codexSamples(url)
-                        case .agy: rows = (try readAgy(url), nil)
-                        case .volcano: rows = (try volcanoSamples(url), nil)
+                        case .agy: rows = (try readAgy(url), [])
+                        case .volcano: rows = (try volcanoSamples(url), [])
                         }
-                        entry = Cached(stamp: stamp, samples: rows.0, quota: rows.1)
+                        entry = Cached(stamp: stamp, samples: rows.0, quotas: rows.1)
                     }
                     fresh[url] = entry
                     readout.samples.append(contentsOf: entry.samples)
-                    if let q = entry.quota, q.checked > (readout.codex?.checked ?? .distantPast) {
-                        readout.codex = q
+                    if let q = entry.quotas.first, q.checked > (readout.codex.first?.checked ?? .distantPast) {
+                        readout.codex = entry.quotas
                     }
                 } catch { failed += 1 }
             }
