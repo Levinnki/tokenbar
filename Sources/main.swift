@@ -104,12 +104,13 @@ import UserNotifications
 
     func popoverDidClose(_ notification: Notification) {
         model.panelOpened = nil
-        model.page = .usage
+        model.resetNavigation()
     }
 
     private func showPanel(txray: Bool = false, test: Bool = false) {
         guard let button = status.button else { return }
-        if txray { model.openTxray(test: test) } else { model.page = .usage }
+        model.resetNavigation()
+        if txray { model.openTxray(test: test) }
         model.selected = nil
         model.panelOpened = Date()
         if Date().timeIntervalSince(model.readout?.updated ?? .distantPast) > 5 { model.refresh() }
@@ -172,7 +173,9 @@ import UserNotifications
     #if DEBUG
     if let i = CommandLine.arguments.firstIndex(of: "--render"), CommandLine.arguments.count > i + 1 {
         for mode in ["main", "history", "settings", "dark", "inbox", "offline"] {
-            model.page = mode == "settings" ? .preferences : (mode == "inbox" ? .inbox : .usage)
+            model.resetNavigation()
+            if mode == "settings" { model.open(.preferences) }
+            else if mode == "inbox" { model.open(.inbox) }
             if mode == "offline" {
                 for _ in 0..<3 { model.connection.record("Tibo", success: false) }
             }

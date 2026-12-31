@@ -53,7 +53,11 @@ struct DayPoint: Identifiable {
     @Published private(set) var lunaError: String?
     private var archive = LunaArchive()
     private var lunaTask: Task<Void, Never>?
-    @Published var page: Page = .usage
+    @Published private(set) var navigation = PanelNavigation()
+    typealias Page = PanelNavigation.Page
+    var page: Page { navigation.page }
+    var backTarget: Page { navigation.backTarget }
+    var isEditingService: Bool { navigation.isEditingService }
     @Published var panelOpened: Date?
     @Published var theme = Theme.system {
         didSet { UserDefaults.standard.set(theme.rawValue, forKey: "style") }
@@ -227,20 +231,49 @@ struct DayPoint: Identifiable {
         selectDay(addDays(n, to: day))
     }
 
+    private func updateNavigation(_ change: (inout PanelNavigation) -> Void) {
+        var updated = navigation
+        change(&updated)
+        guard updated != navigation else { return }
+        navigation = updated
+    }
+
+    func open(_ next: Page) {
+        updateNavigation { $0.open(next) }
+    }
+
+    func back() {
+        updateNavigation { $0.back() }
+        if navigation.page == .inbox {
+            markInboxRead()
+        }
+    }
+
+    func resetNavigation() {
+        updateNavigation { $0.reset() }
+    }
+
+    func beginServiceEdit(adding: Bool) {
+        updateNavigation { $0.beginServiceEdit(adding: adding) }
+    }
+
+    func cancelServiceEdit() {
+        updateNavigation { $0.cancelServiceEdit() }
+    }
+
     private(set) var focusedService: ServiceID?
 
     func openDetails(_ id: ServiceID? = nil) {
         focusedService = id
-        page = .details
+        open(.details)
     }
 
-    enum Page { case usage, inbox, preferences, txray, details, services }
     let txray = TxrayService()
     @Published private(set) var proxy = TxraySnapshot()
     @Published private(set) var proxyBusy = false
 
     func openTxray(test: Bool = false) {
-        page = .txray
+        open(.txray)
         performTxray(test ? (localOnly ? .validate : .checkAll) : .refresh)
     }
 
@@ -273,10 +306,14 @@ struct DayPoint: Identifiable {
     var failedSources: String { connection.blocked.joined(separator: "、") }
     var inFlight: Bool { checking || fetching }
 
-    func openInbox() {
-        page = .inbox
+    private func markInboxRead() {
         for item in inbox.items { inbox.markRead(item.id) }
         saveInbox()
+    }
+
+    func openInbox() {
+        open(.inbox)
+        markInboxRead()
     }
 
     private func restoreLuna() {

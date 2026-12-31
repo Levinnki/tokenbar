@@ -45,7 +45,7 @@ struct ModelPanel: View {
                 Button("[ › ]") { model.step(1) }.disabled(model.selected == nil).help("后一天")
                 if model.selected != nil { Button("今天") { model.selected = nil } }
                 Spacer()
-                Button("管理来源 ›") { model.page = .services }.fontWeight(.semibold)
+                Button("管理来源 ›") { model.open(.services) }.fontWeight(.semibold)
             }.buttonStyle(.plain)
             Picker("分组", selection: $byModel) {
                 Text("按服务来源").tag(false)
@@ -108,13 +108,11 @@ struct ServicesPanel: View {
     @ObservedObject var model: Dashboard
     let p: Palette
     @ServiceState private var editing: UsageService?
-    @ServiceState private var adding = false
 
     var body: some View {
-        if let editing {
-            ServiceEditor(model: model, p: p, original: editing, adding: adding) {
-                self.editing = nil
-                adding = false
+        if let mode = model.navigation.serviceEdit, let editing {
+            ServiceEditor(model: model, p: p, original: editing, adding: mode == .add) {
+                model.cancelServiceEdit()
             }
         } else {
             VStack(alignment: .leading, spacing: 13) {
@@ -123,8 +121,8 @@ struct ServicesPanel: View {
                     Spacer()
                     Button("模型明细 ›") { model.openDetails() }.padding(.trailing, 8)
                     Button {
-                        adding = true
                         editing = UsageService(id: ServiceID(driver: .opencode, providerID: ""))
+                        model.beginServiceEdit(adding: true)
                     } label: {
                         Text("+ 添加来源").padding(.horizontal, 10).padding(.vertical, 6)
                             .foregroundStyle(p.base).background(p.ink)
@@ -140,7 +138,10 @@ struct ServicesPanel: View {
                                     Text(service.enabled ? "[x]" : "[ ]").font(mono(13,.bold))
                                         .frame(width: 32, height: 40).contentShape(Rectangle())
                                 }.accessibilityLabel(service.name).accessibilityValue(service.enabled ? "开" : "关")
-                                Button { editing = service } label: {
+                                Button {
+                                    editing = service
+                                    model.beginServiceEdit(adding: false)
+                                } label: {
                                     HStack {
                                         VStack(alignment: .leading, spacing: 5) {
                                             Text(service.name).font(mono(12,.bold))

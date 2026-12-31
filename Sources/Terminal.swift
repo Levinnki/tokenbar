@@ -220,6 +220,17 @@ struct DashboardView: View {
         }
     }
 
+    private var backHint: String {
+        switch model.backTarget {
+        case .usage: return "返回用量"
+        case .preferences: return "返回设置"
+        case .services: return "返回服务来源"
+        case .details: return "返回模型明细"
+        case .inbox: return "返回 X 重置公告"
+        case .txray: return "返回 Txray"
+        }
+    }
+
     private var top: some View {
         HStack(spacing: 4) {
             if model.page == .usage {
@@ -229,7 +240,7 @@ struct DashboardView: View {
                 }
                 Text("TOKENBAR").tracking(1.25).font(mono(15, .heavy))
             } else {
-                Key(symbol:"chevron.left", hint:"返回用量") { model.page = .usage }
+                Key(symbol:"chevron.left", hint: backHint) { model.back() }
                 Text(pageTitle)
                     .font(mono(14, .bold))
             }
@@ -255,7 +266,7 @@ struct DashboardView: View {
                 Key(symbol: "arrow.clockwise", hint: model.localOnly ? "刷新本机用量" : "刷新用量、额度和公告") { model.refresh(manual: true) }
             }
             if model.page != .preferences {
-                Key(symbol: "slider.horizontal.3", hint: "设置") { model.page = .preferences }
+                Key(symbol: "slider.horizontal.3", hint: "设置") { model.open(.preferences) }
             }
         }.frame(height: 24)
     }
@@ -335,7 +346,7 @@ struct DashboardView: View {
                 Text(history ? "当月" : "本月").frame(width: 90, alignment: .trailing)
             }.font(mono(11,.medium)).foregroundStyle(p.soft)
             if rows.isEmpty {
-                Button("[ 管理来源 ]  暂无可用记录") { model.page = .services }
+                Button("[ 管理来源 ]  暂无可用记录") { model.open(.services) }
                     .buttonStyle(.plain).frame(height: 44)
             } else if rows.count > 4 {
                 ScrollView { usageRows(rows) }.frame(height: 72)
@@ -528,7 +539,7 @@ struct DashboardView: View {
             reminderOptions
             section("服务来源", "PROVIDERS", mark:"++")
             HStack {
-                Button("[ 管理来源与月预算 › ]") { model.page = .services }
+                Button("[ 管理来源与月预算 › ]") { model.open(.services) }
                 Spacer()
                 Button("[ 模型明细 › ]") { model.openDetails() }
             }.buttonStyle(.plain)
@@ -541,7 +552,7 @@ struct DashboardView: View {
                 Button("[ 退出 TokenBar ]") { NSApp.terminate(nil) }.buttonStyle(.plain)
                 Spacer()
                 Button {
-                    model.page = .usage
+                    model.resetNavigation()
                 } label: {
                     Text("[ 完成 ]").font(mono(12,.bold))
                         .padding(.horizontal,12).padding(.vertical,7)
