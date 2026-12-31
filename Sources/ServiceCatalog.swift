@@ -87,16 +87,31 @@ struct ServicePlan: Equatable, Codable {
     }
 }
 
+enum BillingMode: String, Codable {
+    case subscription, tokens
+}
+
 struct UsageService: Identifiable, Codable, Equatable {
     let id: ServiceID
     var name: String
     var enabled = true
     var plan: ServicePlan?
+    var billing: BillingMode?
 
     init(id: ServiceID) {
         self.id = id
         name = id.defaultName
         if id == .volcano { plan = ServicePlan(monthly: 3000, price: 15) }
+        billing = nil
+    }
+
+    var resolvedBilling: BillingMode {
+        if let billing { return billing }
+        if plan != nil { return .tokens }
+        switch id {
+        case .codex, .agy, .claude: return .subscription
+        default: return .tokens
+        }
     }
 }
 
@@ -195,7 +210,17 @@ struct ServiceUsage: Encodable, Identifiable {
             var counts = Counts()
             for model in models { counts.add(model.counts) }
             return ServiceUsage(id: service.id, name: service.name, counts: counts, models: models,
-                                balance: service.plan?.balance(for: counts.month))
+                                balance: service.activePlan?.balance(for: counts.month))
         }
+    }
+}
+
+extension UsageService {
+    var activePlan: ServicePlan? { resolvedBilling == .tokens ? plan : nil }
+}
+
+extension ServiceCatalog {
+    func subscribed(_ id: ServiceID) -> Bool {
+        enabled(id) && self[id].resolvedBilling == .subscription
     }
 }

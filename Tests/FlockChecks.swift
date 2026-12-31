@@ -10,7 +10,7 @@ import CoreGraphics
         }
         // Exercise the actual projected cells, including the edge-on views
         // where the old left/right perspective ratio divides by zero.
-        for tick in 0...1200 {
+        for tick in 0...600 {
             let time = Double(tick) / 60
             let frame = Flock.Frame(elapsed: start + time, still: false)
             let yaw = time * .pi / 10
@@ -45,15 +45,15 @@ import CoreGraphics
             for tick in 0..<Int(ceil(Flock.Cycle.interval * 60)) {
                 let t = Double(tick)/60
                 let frame = Flock.Frame(elapsed:start+t, still:false)
-                precondition(frame.isAGY == (agy != (t >= 21.89)))
+                precondition(frame.isAGY == (agy != (t >= 11.89)))
                 let level = frame.relief
                 precondition((0...1).contains(level) && abs(level-previous) < 0.2)
-                if t <= 20 { precondition(level == 1) }
-                if (21.88...21.92).contains(t) { precondition(level == 0) }
-                if t < 21.89 { precondition(level <= previous) }
+                if t <= 10 { precondition(level == 1) }
+                if (11.88...11.92).contains(t) { precondition(level == 0) }
+                if t < 11.89 { precondition(level <= previous) }
                 else { precondition(level >= previous) }
                 previous = level
-                if t <= 20 {
+                if t <= 10 {
                     for bird in Flock.birds {
                         if frame.isAGY && bird.secondary { continue }
                         let cell = frame.isAGY ? bird.agy : bird.openAI
@@ -65,9 +65,9 @@ import CoreGraphics
                 }
             }
             precondition(previous > 0.95)
-            let air = Flock.Frame(elapsed:start+21.89, still:false)
+            let air = Flock.Frame(elapsed:start+11.89, still:false)
             precondition(air.relief == 0)
-            let still = Flock.Frame(elapsed:start+22, still:true)
+            let still = Flock.Frame(elapsed:start+12, still:true)
             precondition(still.isAGY == agy && still.relief == 0 && still.pose.rotate(v) == v)
             for bird in Flock.birds {
                 let point = still.sample(bird)
@@ -106,7 +106,7 @@ import CoreGraphics
                 precondition(frame.isAGY == agy && frame.relief == 1)
             }
             precondition(Flock.Cycle(elapsed: start).pose.yaw == 0)
-            precondition(Flock.Cycle(elapsed: takeoff).pose.yaw == 2 * .pi)
+            precondition(Flock.Cycle(elapsed: takeoff).pose.yaw == .pi)
             precondition(Flock.Cycle(elapsed: takeoff.nextUp).flight > 0)
         }
     }
@@ -128,17 +128,19 @@ import CoreGraphics
         precondition(signature(0) != signature(1))
         precondition(signature(interval) != signature(interval+1))
         precondition(signature(0,still:true) == signature(4,still:true))
-        precondition(signature(interval,still:true) == signature(interval+22,still:true))
+        precondition(signature(interval,still:true) == signature(interval+12,still:true))
         for mark in [first, second] {
             let middle = mark.map(\.position.x).reduce(0,+) / Double(mark.count)
             precondition(abs(middle-Flock.width/2) < 2)
             precondition(mark.allSatisfy { abs($0.position.x-Flock.width/2) < 70 })
         }
         let wings = Set("^vwm".utf8)
-        for time in [21.89, interval + 21.89] {
-            let air = points(time)
-            precondition(air.count == Flock.birds.count && air.allSatisfy { wings.contains($0.glyph) })
-        }
+        let air = points(11.89)
+        precondition(air.count == Flock.birds.count && air.allSatisfy { wings.contains($0.glyph) })
+        let dust = points(interval + 11.89)
+        precondition(dust.count > 70 && dust.count < Flock.birds.count / 2)
+        precondition(dust.allSatisfy { !wings.contains($0.glyph) })
+        precondition(dust.map(\.position.x).max()! - dust.map(\.position.x).min()! > 150)
         for tick in 0..<Int(ceil(2 * interval * 60)) {
             for item in points(Double(tick)/60) {
                 precondition((33...126).contains(item.glyph))

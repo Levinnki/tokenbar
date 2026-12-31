@@ -12,20 +12,24 @@ struct MarkSurface {
         let base: Double
     }
 
-    static let blossom = MarkSurface(agy:false)
-    static let arch = MarkSurface(agy:true)
+    let mark: Flock.Mark
+    let landings: [Flock.Landing]
     let face: [Vertex]
     let walls: [Vertex]
     let motes: [Vertex]
     let depth: Double
 
-    private init(agy: Bool) {
+    init(_ mark: Flock.Mark) {
+        self.mark = mark
+        let agy = mark == .agy
+        let samples = Flock.landings(for: mark)
+        landings = samples
         let pitchX = Flock.stepX, pitchY = Flock.stepY
-        let thickness = agy ? 16.0 : 9.5
+        let thickness = agy ? 16.0 : (mark == .openAI ? 9.5 : 12.0)
         depth = thickness
         // Reconstruct the antialiased contour, including the inner holes of
         // the knot. Boundary samples are interpolated between character cells.
-        let cells = Flock.birds.map { agy ? $0.agy : $0.openAI }
+        let cells = samples.map(\.cell)
         let left = cells.map(\.x).min() ?? 0
         let top = cells.map(\.y).min() ?? 0
         let width = Int((((cells.map(\.x).max() ?? 0)-left)/pitchX).rounded()) + 5
@@ -71,7 +75,7 @@ struct MarkSurface {
             let normal = unit(bevel * 0.95 + Vec(cell.x * crown/65, (cell.y+15)*crown/100, 1))
             let point = plane + Vec(0,0,(value-0.5)*2.2 + crown*5)
             front.append(Vertex(position:point,normal:normal,glyph:cell.code,phase:seed,base:value))
-            if (agy && Flock.birds[n].secondary) || value < 0.50 { continue }
+            if samples[n].duplicate || value < 0.50 { continue }
             for (step,delta) in directions where mask[i+step] < 0.50 {
                 let f = (value-0.5) / (value-mask[i+step])
                 let edge = plane + delta*f
@@ -136,15 +140,42 @@ final class MarkScene {
         dots.append(dot)
     }
 
-    func draw(elapsed:Double) {
-        let frame = Flock.Frame(elapsed: elapsed, still: false)
-        let pose = frame.pose, agy = frame.isAGY, relief = frame.relief
+    private var playback = Flock.Playback()
+    private var active: MarkSurface?
+    private var destination: MarkSurface?
+
+    // The app supplies a live target. Without one, render the deterministic
+    // two-mark sequence used by the standalone animation preview.
+    func draw(elapsed: Double, marks: [Flock.Mark]? = nil) {
+        let from: Flock.Mark, to: Flock.Mark, phase: Double
+        let frame: Flock.Frame
+        if let marks {
+            let step = playback.advance(elapsed: elapsed, marks: marks)
+            from = step.from
+            to = step.to
+            frame = Flock.Frame(elapsed: step.time, still: false)
+            phase = elapsed.isFinite ? elapsed : 0
+        } else {
+            frame = Flock.Frame(elapsed: elapsed, still: false)
+            from = frame.agy ? .agy : .openAI
+            to = frame.agy ? .openAI : .agy
+            phase = frame.time
+        }
+        // Retain geometry for at most two shapes, never animation frames.
+        if active?.mark != from {
+            active = destination?.mark == from ? destination : MarkSurface(from)
+            destination = nil
+        }
+        if from != to && destination?.mark != to { destination = MarkSurface(to) }
+        guard let first = active else { return }
+        let second = destination ?? first
+        let model = frame.isAGY == frame.agy ? first : second
+        let pose = frame.pose, relief = frame.relief
         dots.removeAll(keepingCapacity:true)
         z.withUnsafeMutableBufferPointer { $0.update(repeating: -.infinity) }
-        let model = agy ? MarkSurface.arch : MarkSurface.blossom
         let center = Vec(0,0,model.depth*0.5)
-        // Five particle orbits and ten ripples per mark keep their old tempo.
-        let phaseTime = frame.time * (10 * Double.pi / Self.interval)
+        // Three orbits per half-turn and transition, close to the original tempo.
+        let phaseTime = phase * (6 * Double.pi / Self.interval)
         let scale = 0.98
         // Tilted surfaces catch a fixed upper-left light. Distant walls use
         // lighter ink, with a fine rim along the rear edge.
@@ -176,11 +207,11 @@ final class MarkScene {
             let vertex = model.face[i]
             var raw = Vec.zero, glyph = vertex.glyph, light = 1.0
             if relief < 1 {
-                guard let point = frame.sample(bird) else { continue }
+                guard let point = frame.sample(bird, from: first.landings[i], to: second.landings[i]) else { continue }
                 raw = Vec((point.position.x-Flock.width/2)*0.87,point.position.y-Flock.height/2,0)
                 glyph = point.glyph
-                light = point.ink == .solid ? 1 : (point.ink == .shadow ? 0.68 : 0.47)
-            } else if agy && bird.secondary { continue }
+                light = point.opacity * (point.ink == .solid ? 1 : (point.ink == .shadow ? 0.68 : 0.47))
+            } else if model.landings[i].duplicate { continue }
             if relief == 0 {
                 stamp(raw,glyph,light,occlude:false)
                 continue

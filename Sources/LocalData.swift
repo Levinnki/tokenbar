@@ -308,7 +308,7 @@ func codexSamples(_ url: URL) throws -> ([Sample], [Quota]) {
     return (reader.samples, reader.quotas)
 }
 
-func agyQuotas(_ data: Data, checked: Date) throws -> [Quota] {
+func agyQuotas(_ data: Data, checked: Date, includeFiveHour: Bool = false) throws -> [Quota] {
     struct Reply: Decodable {
         struct Command: Decodable {
             struct Body: Decodable {
@@ -328,12 +328,16 @@ func agyQuotas(_ data: Data, checked: Date) throws -> [Quota] {
         let command: Command
     }
     let groups = try JSONDecoder().decode(Reply.self, from: data).command.data.groups
-    let quotas = groups.compactMap { group -> Quota? in
-        guard let week = group.buckets.first(where: { $0.window == "weekly" }),
-              let left = week.remaining_fraction, (0...1).contains(left) else { return nil }
+    let windows = includeFiveHour ? ["weekly", "5h"] : ["weekly"]
+    let quotas = groups.flatMap { group -> [Quota] in
         let name = group.name.replacingOccurrences(of: " Models", with: "")
             .replacingOccurrences(of: " models", with: "").replacingOccurrences(of: " and ", with: " / ")
-        return Quota(name: "AGY · " + name, remaining: left, reset: week.reset_time.flatMap(isoDate), checked: checked)
+        return windows.compactMap { window -> Quota? in
+            guard let bucket = group.buckets.first(where: { $0.window == window }),
+                  let left = bucket.remaining_fraction, (0...1).contains(left) else { return nil }
+            return Quota(name: "AGY · " + name, remaining: left, reset: bucket.reset_time.flatMap(isoDate),
+                         checked: checked, windowMinutes: window == "5h" ? 300 : 10080)
+        }
     }
     guard !quotas.isEmpty else { throw ReadFailure.format }
     return quotas
@@ -357,7 +361,7 @@ func requestAgyQuotas() throws -> [Quota] {
         throw ReadFailure.cli
     }
     guard process.terminationStatus == 0 else { throw ReadFailure.cli }
-    return try agyQuotas(pipe.fileHandleForReading.readDataToEndOfFile(), checked: Date())
+    return try agyQuotas(pipe.fileHandleForReading.readDataToEndOfFile(), checked: Date(), includeFiveHour: true)
 }
 
 private func readAgy(_ url: URL) throws -> [Sample] {

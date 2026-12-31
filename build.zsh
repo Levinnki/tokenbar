@@ -12,6 +12,7 @@ export MACOSX_DEPLOYMENT_TARGET=13.0
 cp Resources/Info.plist "$app/Contents/"
 cp Vendor/zstd/LICENSE "$app/Contents/Resources/Zstandard-LICENSE.txt"
 cp Vendor/Txray/LICENSE "$app/Contents/Resources/Txray-LICENSE.txt"
+cp Vendor/LobeIcons/LICENSE "$app/Contents/Resources/LobeIcons-LICENSE.txt"
 /usr/bin/swift Resources/Icon.swift "$out/AppIcon.iconset"
 /usr/bin/iconutil -c icns "$out/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 /usr/bin/codesign --force --sign - --identifier local.levinnki.TokenBar "$app"

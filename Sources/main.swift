@@ -70,7 +70,7 @@ import UserNotifications
             let label = quota.windowMinutes == 300 ? "5h" : "周"
             return label + (quota.stale(at: now) ? "≈" : " ") + Format.percent(quota.remaining)
         }
-        let suffix = model.showCodex && model.catalog.enabled(.codex) ? " " + (balances.isEmpty ? "CX —" : balances.joined(separator: "  ")) : ""
+        let suffix = model.showCodex && model.catalog.subscribed(.codex) ? " " + (balances.isEmpty ? "CX —" : balances.joined(separator: "  ")) : ""
         button.title = "[=]" + indicator + (model.showTotal ? " " + title : "") + suffix
         let reminder = unread > 0 ? " · " + String(unread) + " 条未读重置公告" : ""
         let mode = model.localOnly ? "\n仅本机模式" :
@@ -147,7 +147,7 @@ import UserNotifications
     let model = Dashboard()
     let data = MeterReader().scan()
     model.readout = data
-    if model.catalog.enabled(.agy), CommandLine.arguments.contains("--live-quota") && !CommandLine.arguments.contains("--local-only") {
+    if model.catalog.subscribed(.agy), CommandLine.arguments.contains("--live-quota") && !CommandLine.arguments.contains("--local-only") {
         model.weekly = try requestAgyQuotas()
     }
     if CommandLine.arguments.contains("--report") {
@@ -160,7 +160,7 @@ import UserNotifications
             let warnings: [String]
             let announcements: [ResetNotice]
         }
-        let limits = (model.catalog.enabled(.agy) ? model.weekly : []) + (model.visible?.codex ?? [])
+        let limits = (model.catalog.subscribed(.agy) ? model.weekly : []) + (model.visible?.codex ?? [])
         let details = Details(at: data.updated, report: model.summary, services: model.details,
                               models: ServiceUsage.modelTotals(model.details), limits: limits,
                               warnings: model.visible?.issues ?? [], announcements: model.inbox.items.map(\.notice))

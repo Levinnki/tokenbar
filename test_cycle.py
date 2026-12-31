@@ -6,7 +6,7 @@ import unittest
 
 
 class CycleTests(unittest.TestCase):
-    def test_full_turn_before_each_flight(self):
+    def test_half_turn_before_each_transition(self):
         source = Path('Sources/Flock.swift')
         with tempfile.TemporaryDirectory() as tmp:
             sources = [source, 'Tests/CycleChecks.swift']

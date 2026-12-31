@@ -147,7 +147,8 @@ struct ServicesPanel: View {
                                             Text(service.id.keyLabel).font(mono(11)).foregroundStyle(p.soft)
                                         }.lineLimit(1).truncationMode(.middle)
                                         Spacer()
-                                        if service.plan != nil { Text("月预算").font(mono(10.5)).foregroundStyle(p.soft) }
+                                        Text(service.resolvedBilling == .subscription ? "订阅" : "Token")
+                                            .font(mono(10.5)).foregroundStyle(p.soft)
                                         Text(model.discovered.contains(service.id) ? "已识别" : "无记录")
                                             .font(mono(10.5)).foregroundStyle(p.soft)
                                         Text("›").font(mono(16,.bold))
@@ -175,6 +176,7 @@ private struct ServiceEditor: View {
     @ServiceState private var driver: UsageDriver = .opencode
     @ServiceState private var provider = ""
     @ServiceState private var name = ""
+    @ServiceState private var billing: BillingMode = .tokens
     @ServiceState private var budgeted = false
     @ServiceState private var monthly = ""
     @ServiceState private var price = ""
@@ -192,12 +194,12 @@ private struct ServiceEditor: View {
         guard let id else { return "填写服务 ID，仅用字母、数字、点、下划线及短横线。" }
         if adding && model.services.contains(where: { $0.id == id }) { return "来源已存在，请返回列表编辑。" }
         if name.count > 40 || name.lowercased().hasPrefix("sk-") { return "显示名称最多 40 个字符，请勿填写密钥。" }
-        if budgeted && plan == nil { return "预算和单价请填 0.01 至 100000000 之间的数值。" }
+        if billing == .tokens && budgeted && plan == nil { return "预算和单价请填 0.01 至 100000000 之间的数值。" }
         return nil
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        VStack(alignment: .leading, spacing: 12) {
             Text(adding ? "// 添加服务来源" : "// 编辑服务来源").font(mono(13,.bold))
             if adding {
                 Picker("读取工具", selection: $driver) {
@@ -212,15 +214,27 @@ private struct ServiceEditor: View {
             }
             field("显示名称", id?.defaultName ?? "例如 团队网关", $name)
             Rectangle().fill(p.line).frame(height: 1).padding(.vertical, 4)
-            Button { budgeted.toggle() } label: {
-                Text(budgeted ? "[x]  按自然月估算余额" : "[ ]  按自然月估算余额").font(mono(12,.bold))
-            }.buttonStyle(.plain)
-            if budgeted {
-                field("每月预算（元）", "3000", $monthly)
-                field("每亿 token（元）", "15", $price)
-                if let plan {
-                    Text("每月约 \(Format.token(plan.balance(for: 0).tokensLeft)) tokens，按本地时间每月 1 日重置。")
-                        .foregroundStyle(p.soft)
+            Picker("计费方式", selection: $billing) {
+                Text("订阅额度").tag(BillingMode.subscription)
+                Text("按 token 计费").tag(BillingMode.tokens)
+            }.pickerStyle(.segmented)
+            if billing == .subscription {
+                Text(subscriptionHint)
+                    .font(mono(11)).foregroundStyle(p.soft).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Button { budgeted.toggle() } label: {
+                    Text(budgeted ? "[x]  按自然月估算余额" : "[ ]  按自然月估算余额").font(mono(12,.bold))
+                }.buttonStyle(.plain)
+                if budgeted {
+                    field("每月预算（元）", "3000", $monthly)
+                    field("每亿 token（元）", "15", $price)
+                    if let plan {
+                        Text("月额度约 \(Format.token(plan.balance(for: 0).tokensLeft)) tokens，由此来源的模型共享。")
+                            .font(mono(11)).foregroundStyle(p.soft)
+                    }
+                } else {
+                    Text("首页按模型列出当月用量和占比。开启预算后还会显示该来源的月余额。")
+                        .font(mono(11)).foregroundStyle(p.soft).fixedSize(horizontal: false, vertical: true)
                 }
             }
             if let problem { Text("! " + problem).font(mono(11,.semibold)) }
@@ -240,7 +254,9 @@ private struct ServiceEditor: View {
                     let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
                     service.name = clean.isEmpty ? id.defaultName : clean
                     service.enabled = original.enabled
-                    service.plan = budgeted ? plan : nil
+                    service.billing = billing
+                    // Switching modes keeps the previous token plan for later use.
+                    service.plan = billing == .subscription ? original.plan : (budgeted ? plan : nil)
                     model.saveService(service)
                     done()
                 } label: {
@@ -252,12 +268,19 @@ private struct ServiceEditor: View {
         .onAppear {
             guard !adding else { return }
             name = original.name
+            billing = original.resolvedBilling
             if let plan = original.plan {
                 budgeted = true
                 monthly = String(plan.monthly)
                 price = String(plan.price)
             }
         }
+    }
+
+    private var subscriptionHint: String {
+        if id == .codex { return "读取 Codex 提供的周额度和 5 小时额度。同一账户的模型共用这些窗口。" }
+        if id == .agy { return "显示 AGY 返回的额度组和重置时间。共用额度的模型只计一次。" }
+        return "此来源暂时没有可读的订阅额度快照。首页仍显示本机用量，额度位置会标为暂无快照。"
     }
 
     private func field(_ title: String, _ placeholder: String, _ binding: Binding<String>) -> some View {

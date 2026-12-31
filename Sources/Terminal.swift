@@ -190,12 +190,8 @@ struct DashboardView: View {
                     let report = model.summary
                     hero(report,data)
                     counts
-                    if showAGY || showCodex { limits(data) }
-                    if let row = model.details.first(where: { $0.balance != nil }),
-                       let plan = model.catalog[row.id].plan, let balance = row.balance {
-                        budget(row.name, plan, balance)
-                    }
-                    Spacer(minLength: 0)
+                    HomeMetersView(model: model, data: data, p: p, history: history)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     footer(data)
                 } else {
                     Spacer()
@@ -282,7 +278,8 @@ struct DashboardView: View {
                 }.frame(width:162, alignment:.leading)
                 Spacer(minLength: 0)
                 FlockView(palette: p, opened:model.panelOpened,
-                          motion: !still)
+                          motion: !still, marks: Flock.Mark.rotation(model.details))
+                    .id(model.selected)
             }
             UsageChart(chart: model.chart, model: model,
                        selected: Calendar.current.startOfDay(for: model.asOf), p: p)
@@ -380,77 +377,6 @@ struct DashboardView: View {
             Rectangle().fill(p.line).frame(height: 1).padding(.horizontal, 3)
             Text(detail).foregroundStyle(p.soft).font(mono(10.5))
         }
-    }
-
-    private var showAGY: Bool {
-        model.catalog.enabled(.agy) && (model.discovered.contains(.agy) || model.agyInstalled || !model.weekly.isEmpty)
-    }
-
-    private var showCodex: Bool {
-        model.catalog.enabled(.codex) && (model.discovered.contains(.codex) || model.visible?.codex.isEmpty == false)
-    }
-
-    private func limits(_ data: Readout) -> some View {
-        let now = Date()
-        return VStack(spacing: 7) {
-            section(history ? "当前账户剩余" : "账户剩余", "距重置  /  本地时间")
-            if showAGY && model.weekly.isEmpty {
-                quotaRow(nil, model.localOnly ? "AGY · 已暂停" : (!model.agyInstalled ? "AGY · 未安装" :
-                              (model.checking ? "AGY · 查询中" : "AGY · 未获取")), at: now)
-            } else if showAGY {
-                ForEach(model.weekly.prefix(2), id: \.name) { item in
-                    quotaRow(item, (model.usingCachedAGY ? "缓存 · " : "") + item.name, at: now)
-                }
-            }
-            if showCodex && data.codex.isEmpty {
-                quotaRow(nil, "Codex · 暂无快照", at: now)
-            }
-            ForEach(data.codex, id: \.name) { item in
-                let old = item.current(at: now) && item.stale(at: now)
-                quotaRow(item, "Codex · " + item.windowTitle + (old ? " · 旧" : ""), at: now)
-            }
-        }
-    }
-
-    private func balanceBar(_ value: Double) -> some View {
-        GeometryReader { area in
-            let width = area.size.width
-            let fraction = min(1, max(0, value))
-            // Keep a visible sliver for very small balances and nearly full budgets.
-            let fill = fraction == 0 || fraction == 1 ? width * fraction
-                : max(0, min(width - 1, max(1, (width * fraction).rounded())))
-            Rectangle().fill(p.bar).frame(width: fill)
-        }
-        .background(p.track)
-        .frame(height: 10)
-        .accessibilityHidden(true)
-    }
-
-    private func quotaRow(_ q: Quota?, _ name: String, at now: Date) -> some View {
-        let active = q?.current(at: now) == true ? q : nil
-        return HStack(spacing: 5) {
-            Text(name).font(mono(11.2,.medium)).lineLimit(1).minimumScaleFactor(0.76)
-                .frame(width: 122, alignment: .leading).truncationMode(.middle)
-            balanceBar(active?.remaining ?? 0)
-            Text(active.map { Format.percent($0.remaining) } ?? "—").font(mono(12,.bold)).frame(width:37, alignment:.trailing)
-            Text(active?.countdown(at: now) ?? "—").font(mono(11)).frame(width: 54, alignment: .trailing)
-            Text(active?.reset.map { Format.date($0, "M/d HH:mm") } ?? (q != nil && active == nil ? "待更新" : "—"))
-                .frame(width: 79, alignment: .trailing).font(mono(11)).foregroundStyle(p.soft)
-        }.help(q.map { $0.name + " · 快照 " + Format.date($0.checked,"M/d HH:mm") } ?? "暂无额度快照")
-    }
-
-    private func budget(_ name: String, _ plan: ServicePlan, _ balance: MonthBalance) -> some View {
-        VStack(spacing: 7) {
-            section(name, "预估 · ¥\(plan.price.formatted()) / 亿 tokens", mark: "++").lineLimit(1)
-            HStack(spacing: 6) {
-                Text(history ? "当月剩余" : "本月剩余")
-                Text(Format.token(balance.tokensLeft) + " tokens").font(mono(12,.bold))
-                Spacer()
-                Text("已用 " + Format.money(balance.spent)).foregroundStyle(p.soft).font(mono(11))
-                Text("余 " + Format.money(balance.left)).fontWeight(.semibold)
-            }.lineLimit(1).minimumScaleFactor(0.7)
-            balanceBar(balance.left / plan.monthly)
-        }.help("自然月预算 \(Format.money(plan.monthly))，约剩 \(balance.tokensLeft.formatted()) tokens")
     }
 
     private func footer(_ data: Readout) -> some View {

@@ -120,6 +120,7 @@ private enum GlyphAtlas {
 private final class FlightLayer: NSView {
     var palette = Palette(night: false)
     var start = Date()
+    var marks: [Flock.Mark] = [.neutral]
     private var timer: Timer?
     private let art = CALayer()
     private let scene = MarkScene()
@@ -151,7 +152,7 @@ private final class FlightLayer: NSView {
     }
     func drawFrame() {
         guard let cg = bitmap else { return }
-        scene.draw(elapsed: Date().timeIntervalSince(start))
+        scene.draw(elapsed: Date().timeIntervalSince(start), marks: marks)
         GlyphAtlas.render(cg, palette: palette, dots: scene.dots)
         art.contents = cg.makeImage()
     }
@@ -165,15 +166,19 @@ private final class FlightLayer: NSView {
 
 private struct LiveMark: NSViewRepresentable {
     let start: Date
+    let marks: [Flock.Mark]
     let palette: Palette
     func makeNSView(context: Context) -> FlightLayer {
         let view = FlightLayer()
+        view.start = start
+        view.marks = marks
         view.wantsLayer = true
         view.layerContentsRedrawPolicy = .onSetNeedsDisplay
         return view
     }
     func updateNSView(_ view: FlightLayer, context: Context) {
         view.start = start
+        view.marks = marks
         view.palette = palette
         view.drawFrame()
     }
@@ -184,16 +189,17 @@ struct FlockView: View {
     let palette: Palette
     let opened: Date?
     let motion: Bool
+    let marks: [Flock.Mark]
 
     var body: some View {
         Group {
             if let opened, motion {
-                LiveMark(start: opened, palette: palette)
+                LiveMark(start: opened, marks: marks, palette: palette)
             } else {
                 Canvas { context, _ in
                     // Use a single fixed view of the same relief for Reduce Motion.
                     let still = MarkScene()
-                    still.draw(elapsed:0.25)
+                    still.draw(elapsed: 0, marks: marks)
                     var grid = TypeGrid(capacity:still.dots.count)
                     for point in still.dots {
                         let shade = point.strength >= 210 ? 0 : (point.strength >= 145 ? 1 : 2)
@@ -206,7 +212,7 @@ struct FlockView: View {
         }
         .frame(width:MarkScene.width, height:MarkScene.height)
         .accessibilityElement(children:.ignore)
-        .accessibilityLabel("OpenAI 与 Google Antigravity")
+        .accessibilityLabel(marks.map(\.title).joined(separator: " / "))
     }
 }
 

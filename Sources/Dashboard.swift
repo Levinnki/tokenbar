@@ -162,7 +162,7 @@ struct DayPoint: Identifiable {
     }
 
     func report(at date: Date) -> Report {
-        let plan = catalog[.volcano].enabled ? catalog[.volcano].plan : nil
+        let plan = catalog[.volcano].enabled ? catalog[.volcano].activePlan : nil
         return summarize(visible?.samples ?? [], now: date, timeZone: .current,
                          monthlyYuan: plan?.monthly ?? 0, pricePerYi: plan?.price ?? 0)
     }
@@ -185,7 +185,7 @@ struct DayPoint: Identifiable {
         if services.contains(where: { !$0.enabled }) {
             data?.samples.removeAll { !catalog.enabled($0.serviceID) }
         }
-        if !catalog.enabled(.codex) { data?.codex = [] }
+        if !catalog.subscribed(.codex) { data?.codex = [] }
         if !catalog.enabled(.agy) { data?.failures[.agy] = nil }
         if !catalog.enabled(.claude) { data?.failures[.claude] = nil }
         visible = data
@@ -194,14 +194,14 @@ struct DayPoint: Identifiable {
     }
 
     private func setService(_ service: UsageService?, for id: ServiceID) {
-        let wasActive = catalog.enabled(id)
+        let wasActive = catalog.subscribed(id)
         catalog.set(service, for: id)
-        if id == .agy && !catalog.enabled(id) {
+        if id == .agy && !catalog.subscribed(id) {
             connection.record(Self.quotaKey, success: true)
         }
         rebuildUsage()
         updateStatus?()
-        if id == .agy, !wasActive, catalog.enabled(id), !localOnly, !checking, panelOpened != nil {
+        if id == .agy, !wasActive, catalog.subscribed(id), !localOnly, !checking, panelOpened != nil {
             fetchQuota()
         }
     }
@@ -350,7 +350,7 @@ struct DayPoint: Identifiable {
             defer { sendingReminder = false }
             let center = UNUserNotificationCenter.current()
             let settings = await center.notificationSettings()
-            guard reminderMinimum == minimum else { return }
+            guard reminderMinimum == minimum, catalog.subscribed(.codex) else { return }
             guard settings.authorizationStatus == .authorized else {
                 reminderMessage = "请在系统设置中允许 TokenBar 通知。"
                 return
@@ -400,7 +400,7 @@ struct DayPoint: Identifiable {
     private static let quotaKey = "AGY 额度"
 
     private func fetchQuota() {
-        guard catalog.enabled(.agy) else { return }
+        guard catalog.subscribed(.agy) else { return }
         lastCheck = Date()
         agyInstalled = FileManager.default.isExecutableFile(atPath: agyExecutable.path)
         guard agyInstalled else {
@@ -413,7 +413,7 @@ struct DayPoint: Identifiable {
             let result = try? requestAgyQuotas()
             DispatchQueue.main.async {
                 self.checking = false
-                guard !self.localOnly, self.catalog.enabled(.agy) else { return }
+                guard !self.localOnly, self.catalog.subscribed(.agy) else { return }
                 if let result {
                     self.weekly = result
                     UserDefaults.standard.set(try? JSONEncoder().encode(result), forKey: "agyWeekly")
