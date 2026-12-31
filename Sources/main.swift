@@ -1,14 +1,17 @@
 import AppKit
 import SwiftUI
 import ServiceManagement
+import UserNotifications
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private let model = Dashboard()
     private let popover = NSPopover()
     private var status: NSStatusItem!
     private var timer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+        if CommandLine.arguments.contains("--local-only") { model.localOnly = true }
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = status.button {
             button.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
@@ -29,12 +32,16 @@ import ServiceManagement
         }
         displayStatus()
         model.refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.model.refresh() }
-        }
+        timer = Timer.scheduledTimer(timeInterval: 60, target: self, selector: #selector(tick),
+                                     userInfo: nil, repeats: true)
         timer?.tolerance = 4
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reload),
                          name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                             withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .list, .sound])
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -44,26 +51,39 @@ import ServiceManagement
 
     private func displayStatus() {
         guard let button = status.button else { return }
-        let today = model.report(at: Date())
+        let now = Date()
+        let today = model.report(at: now)
         let ready = model.readout.map { $0.missing.count < 3 } ?? false
         let partial = !(model.readout?.issues.isEmpty ?? true)
         let title = ready ? (partial ? "≈" : "") + Format.token(today.total.day) : (model.loading ? "…" : "—")
         let unread = model.inbox.unread
-        let alert = model.offline || unread > 0
-        let total = model.showTotal && !model.offline ? " " + title : ""
-        button.title = "[=]" + (alert ? "!" : "") + total
-        if model.offline {
-            button.toolTip = "TokenBar · 网络连接失败，点击重新连接"
-        } else {
-            let reminder = unread > 0 ? " · " + String(unread) + " 条未读重置公告" : ""
-            button.toolTip = "TokenBar · 今日 " + title + " tokens" + reminder + "\n" +
-                Source.allCases.map { $0.title + "  " + (model.readout?.missing.contains($0) == false ? Format.token(today.counts($0).day) : "—") }
-                    .joined(separator: "    ")
+        let indicator = unread > 0 ? "!" : (model.failedSources.isEmpty ? "" : "?")
+        let windows = (model.readout?.codex ?? []).filter { $0.current(at: now) }
+        let balances = windows.map { quota in
+            let label = quota.windowMinutes == 300 ? "5h" : "周"
+            return label + (quota.stale(at: now) ? "≈" : " ") + Format.percent(quota.remaining)
         }
+        let suffix = model.showCodex ? " " + (balances.isEmpty ? "CX —" : balances.joined(separator: "  ")) : ""
+        button.title = "[=]" + indicator + (model.showTotal ? " " + title : "") + suffix
+        let reminder = unread > 0 ? " · " + String(unread) + " 条未读重置公告" : ""
+        let mode = model.localOnly ? "\n仅本机模式" :
+            (model.failedSources.isEmpty ? "" : "\n刷新失败 · " + model.failedSources)
+        let resets = zip(windows, balances).map { quota, balance in
+            "\nCodex " + balance + (quota.countdown(at: now).map { " · " + $0 + " 后重置" } ?? "")
+        }.joined()
+        button.toolTip = "TokenBar · 今日 " + title + " tokens" + reminder + "\n" +
+            Source.allCases.map { $0.title + "  " + (model.readout?.missing.contains($0) == false ? Format.token(today.counts($0).day) : "—") }
+                .joined(separator: "    ") + resets + mode
         button.setAccessibilityLabel(button.toolTip)
     }
 
+    @objc private func tick() { model.refresh() }
     @objc func reload() { model.refresh(manual: true) }
+    @objc private func toggleLocalOnly() { model.localOnly.toggle() }
+    @objc private func openTxray(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: .init())
+    }
     @objc func quit() { NSApp.terminate(nil) }
 
     func applicationDidResignActive(_ notification: Notification) {
@@ -91,6 +111,14 @@ import ServiceManagement
             popover.performClose(nil)
             let menu = NSMenu()
             menu.addItem(withTitle: "刷新用量", action: #selector(reload), keyEquivalent: "r").target = self
+            let local = menu.addItem(withTitle: "仅本机模式", action: #selector(toggleLocalOnly), keyEquivalent: "")
+            local.target = self
+            local.state = model.localOnly ? .on : .off
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "net.txray.macos") {
+                let item = menu.addItem(withTitle: "打开 Txray 控制中心…", action: #selector(openTxray(_:)), keyEquivalent: "")
+                item.representedObject = url
+                item.target = self
+            }
             menu.addItem(.separator())
             menu.addItem(withTitle: "退出 TokenBar", action: #selector(quit), keyEquivalent: "q").target = self
             status.menu = menu
@@ -105,7 +133,9 @@ import ServiceManagement
     let model = Dashboard()
     let data = MeterReader().scan()
     model.readout = data
-    if CommandLine.arguments.contains("--live-quota") { model.weekly = try requestAgyQuotas() }
+    if CommandLine.arguments.contains("--live-quota") && !CommandLine.arguments.contains("--local-only") {
+        model.weekly = try requestAgyQuotas()
+    }
     if CommandLine.arguments.contains("--report") {
         struct Details: Encodable {
             let at: Date
@@ -115,7 +145,7 @@ import ServiceManagement
             let announcements: [ResetNotice]
         }
         let details = Details(at: data.updated, report: model.report(at: data.updated),
-                              limits: (model.weekly + [data.codex].compactMap { $0 }), warnings: data.issues, announcements: model.inbox.items.map(\.notice))
+                              limits: model.weekly + data.codex, warnings: data.issues, announcements: model.inbox.items.map(\.notice))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
@@ -140,24 +170,26 @@ import ServiceManagement
     #endif
 }
 
-MainActor.assumeIsolated {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    if CommandLine.arguments.contains("--login-status") {
-        let status = SMAppService.mainApp.status
-        print(status == .enabled ? "enabled" : (status == .requiresApproval ? "requiresApproval" : "not enabled (\(status.rawValue))"))
-        exit(status == .enabled ? 0 : 1)
-    }
-    if CommandLine.arguments.contains("--report") || CommandLine.arguments.contains("--render") {
-        do { try diagnostics() } catch { fputs("TokenBar diagnostics failed: \(error)\n", stderr); exit(1) }
-    } else {
-        if let id = Bundle.main.bundleIdentifier,
-           let other = NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: { $0.processIdentifier != getpid() }) {
-            other.activate()
-            exit(0)
+@main enum TokenBar {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        if CommandLine.arguments.contains("--login-status") {
+            let status = SMAppService.mainApp.status
+            print(status == .enabled ? "enabled" : (status == .requiresApproval ? "requiresApproval" : "not enabled (\(status.rawValue))"))
+            exit(status == .enabled ? 0 : 1)
         }
-        let delegate = AppDelegate()
-        app.delegate = delegate
-        app.run()
+        if CommandLine.arguments.contains("--report") || CommandLine.arguments.contains("--render") {
+            do { try diagnostics() } catch { fputs("TokenBar diagnostics failed: \(error)\n", stderr); exit(1) }
+        } else {
+            if let id = Bundle.main.bundleIdentifier,
+               let other = NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: { $0.processIdentifier != getpid() }) {
+                other.activate()
+                exit(0)
+            }
+            let delegate = AppDelegate()
+            app.delegate = delegate
+            app.run()
+        }
     }
 }

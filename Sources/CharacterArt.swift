@@ -133,15 +133,14 @@ private final class FlightLayer: NSView {
         art.contentsScale = scale
         art.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
         layer?.addSublayer(art)
-        let tick = Timer(timeInterval: 1.0/60, repeats:true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.window?.isVisible == true else { return }
-                self.drawFrame()
-            }
-        }
+        let tick = Timer(timeInterval: 1.0/60, target: self, selector: #selector(drawIfVisible),
+                         userInfo: nil, repeats: true)
         timer = tick
         RunLoop.main.add(tick, forMode:.common)
         drawFrame()
+    }
+    @objc private func drawIfVisible() {
+        if window?.isVisible == true { drawFrame() }
     }
     func stop() {
         timer?.invalidate()

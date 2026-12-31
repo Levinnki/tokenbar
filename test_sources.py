@@ -48,8 +48,8 @@ class SourceTest(unittest.TestCase):
             subprocess.run(['/usr/bin/clang', '-IVendor/zstd', '-c', name, '-o', obj], check=True)
             objs.append(obj)
         subprocess.run(['/usr/bin/swiftc', '-import-objc-header', 'Sources/LogReader.h',
-                        'Sources/UsageCore.swift', 'Sources/LocalData.swift', 'Tests/DataChecks.swift',
-                        *objs, '-o', cls.binary], check=True)
+                        'Sources/UsageCore.swift', 'Sources/LocalData.swift', 'Sources/CodexReminder.swift',
+                        'Tests/DataChecks.swift', '-Xlinker', objs[0], '-Xlinker', objs[1], '-o', cls.binary], check=True)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -96,17 +96,34 @@ class SourceTest(unittest.TestCase):
             dict(name='Claude and GPT models', buckets=[dict(window='weekly', remaining_fraction=1)])
         ]}}}))
 
-    def read(self):
-        return json.loads(subprocess.check_output([self.binary, str(self.home)]))
+    def read(self, checks=()):
+        return json.loads(subprocess.check_output([self.binary, str(self.home), json.dumps(checks)]))
 
     def test_rollouts_and_weekly_limits(self):
         d = self.read()
         self.assertEqual(d['issues'], [])
         self.assertEqual(sorted(s['tokens'] for s in d['samples'] if s['source']=='codex'), [22,25,31])
-        self.assertAlmostEqual(d['codex']['remaining'], 0.59)
-        self.assertEqual(d['codex']['reset'], 1800000000)
+        self.assertEqual([q['windowMinutes'] for q in d['codex']], [10080, 300])
+        self.assertAlmostEqual(d['codex'][0]['remaining'], 0.59)
+        self.assertEqual(d['codex'][0]['reset'], 1800000000)
+        self.assertAlmostEqual(d['codex'][1]['remaining'], 0.01)
         self.assertEqual([q['remaining'] for q in d['agy']], [0.74, 1])
         self.assertIsNotNone(d['agy'][0].get('reset'))
+
+    def test_codex_reminders_from_quota_only_event(self):
+        # A more recent quota snapshot has no usage and the windows are reversed.
+        t = 1800000000
+        payload = dict(type='token_count', rate_limits=dict(
+            limit_id='codex',
+            primary=dict(window_minutes=10080, used_percent=20, resets_at=t + 5 * 3600),
+            secondary=dict(window_minutes=300, used_percent=70, resets_at=t + 2400)))
+        (self.sessions / 'latest.jsonl').write_text(json.dumps(dict(
+            type='event_msg', timestamp='2027-01-15T08:00:00Z', payload=payload)))
+        d = self.read([dict(at=t, minimum=-1), dict(at=t, minimum=40), dict(at=t, minimum=30),
+                       dict(at=t + 60, minimum=30), dict(at=t + 4 * 3600, minimum=80),
+                       dict(at=t + 5 * 3600, minimum=0)])
+        self.assertEqual(d['reminders'], [[], [], ['10080-6', '300-1'], [], ['10080-1'], []])
+        self.assertEqual(sum(s['tokens'] for s in d['samples'] if s['source'] == 'codex'), 78)
 
     def test_agy_input_output_cache_and_missing_counters(self):
         d = self.read()
