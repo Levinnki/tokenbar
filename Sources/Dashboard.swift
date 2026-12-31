@@ -52,10 +52,15 @@ enum Format {
 struct DayPoint: Identifiable {
     let id: Date
     let count: Int64
+    let label: String
+    let tooltip: String
 }
 
 @MainActor final class Dashboard: ObservableObject {
-    @Published var readout: Readout?
+    let chart = ChartViewport()
+    @Published var readout: Readout? {
+        didSet { chart.update(readout, selected: selected) }
+    }
     @Published var weekly: [Quota] = []
     @Published var inbox = Inbox()
     @Published var page: Page = .usage
@@ -73,7 +78,9 @@ struct DayPoint: Identifiable {
     private var lastTrim = ""
     @Published var loading = false
     @Published var checking = false
-    @Published var selected: Date?
+    @Published var selected: Date? {
+        didSet { chart.reveal(selected) }
+    }
     @Published var monthly = ""
     @Published var perYi = ""
     @Published var service = SMAppService.mainApp.status
@@ -106,7 +113,11 @@ struct DayPoint: Identifiable {
     private var lastCheck = Date.distantPast
     private let reader = MeterReader()
     private let queue = DispatchQueue(label: "TokenBar.usage", qos: .utility)
-    private var cal: Calendar { Calendar(identifier: .gregorian) }
+    private var cal: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        return calendar
+    }
 
     init() {
         let defaults = UserDefaults.standard
@@ -129,33 +140,42 @@ struct DayPoint: Identifiable {
         }
     }
 
+    private var todayStart: Date {
+        cal.startOfDay(for: readout?.updated ?? Date())
+    }
+
+    private func addDays(_ n: Int, to day: Date) -> Date {
+        cal.startOfDay(for: cal.date(byAdding: .day, value: n, to: day)!)
+    }
+
+    func selectDay(_ date: Date) {
+        let day = cal.startOfDay(for: date)
+        let target: Date? = day < todayStart ? day : nil
+        if let target {
+            if let selected, cal.isDate(selected, inSameDayAs: target) { return }
+        } else if selected == nil {
+            return
+        }
+        selected = target
+    }
+
     var asOf: Date {
         let now = readout?.updated ?? Date()
-        guard let selected, selected < cal.startOfDay(for: now) else { return now }
-        return cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: selected))!.addingTimeInterval(-0.001)
+        guard let selected else { return now }
+        let day = cal.startOfDay(for: selected)
+        guard day < cal.startOfDay(for: now) else { return now }
+        return addDays(1, to: day).addingTimeInterval(-0.001)
     }
 
     func report(at date: Date) -> Report {
         summarize(readout?.samples ?? [], now: date, timeZone: .current, monthlyYuan: budget, pricePerYi: price)
     }
 
-    var days: [DayPoint] {
-        let end = cal.startOfDay(for: asOf)
-        let first = cal.date(byAdding: .day, value: -6, to: end)!
-        var counts: [Date: Int64] = [:]
-        let cutoff = asOf
-        for sample in readout?.samples ?? [] where sample.at >= first && sample.at <= cutoff {
-            counts[cal.startOfDay(for: sample.at), default: 0] += sample.tokens
-        }
-        return (0..<7).map {
-            let day = cal.date(byAdding: .day, value: $0, to: first)!
-            return DayPoint(id: day, count: counts[day] ?? 0)
-        }
-    }
+    var days: [DayPoint] { Array(chart.strip.suffix(7)) }
 
     func step(_ n: Int) {
-        let day = cal.date(byAdding: .day, value: n, to: cal.startOfDay(for: asOf))!
-        selected = cal.isDateInToday(day) ? nil : day
+        let day = cal.startOfDay(for: asOf)
+        selectDay(addDays(n, to: day))
     }
 
     enum Page { case usage, inbox, preferences, txray }

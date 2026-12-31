@@ -28,6 +28,132 @@ private struct Key: View {
     }
 }
 
+/// Keep the hit area fixed while the columns underneath the pointer move.
+private struct ChartTrackpad: NSViewRepresentable {
+    let model: Dashboard
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) {
+            [weak view, weak model] event in
+            guard let view, let window = view.window, event.window === window,
+                  let model, model.panelOpened != nil, model.page == .usage,
+                  view.bounds.width > 0, view.bounds.contains(view.convert(event.locationInWindow, from: nil)),
+                  event.hasPreciseScrollingDeltas, !event.phase.contains(.cancelled),
+                  abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
+            else { return event }
+
+            // AppKit already applies the user's natural scrolling preference.
+            let width = view.bounds.width / 7
+            model.chart.move(to: model.chart.offset + event.scrollingDeltaX / width)
+            return nil
+        }
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
+        if let monitor = coordinator.monitor { NSEvent.removeMonitor(monitor) }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator { var monitor: Any? }
+}
+
+private struct TodayButton: View {
+    @ObservedObject var chart: ChartViewport
+    let model: Dashboard
+    let history: Bool
+
+    var body: some View {
+        if history || chart.offset > 0 {
+            Button("今天") { model.selected = nil }.buttonStyle(.plain)
+        }
+    }
+}
+
+private struct UsageChart: View {
+    @ObservedObject var chart: ChartViewport
+    let model: Dashboard
+    let selected: Date
+    let p: Palette
+    private var dragStart = State<CGFloat?>(initialValue: nil)
+
+    // Keep partial bars visible but fade a date before its text would be cut in half.
+    private func labelOpacity(_ day: DayPoint, fraction: CGFloat, column: CGFloat) -> Double {
+        let visible: CGFloat
+        if day.id == chart.strip.first?.id { visible = fraction }
+        else if day.id == chart.strip.last?.id { visible = 1 - fraction }
+        else { return 1 }
+        let halfWidth: CGFloat = day.label.count > 2 ? 19 : 13
+        return min(1, max(0, ((visible - 0.5) * column - halfWidth) / 6))
+    }
+
+    var body: some View {
+        GeometryReader { area in
+            let column = area.size.width / 7
+            let fraction = chart.offset.truncatingRemainder(dividingBy: 1)
+            let x = (fraction - 1) * column
+            // Blend adjacent scales so crossing a tall bar never produces a sudden jump.
+            let counts = chart.strip.map(\.count)
+            let newer = Double(max(1, counts.dropFirst().max() ?? 0))
+            let older = Double(max(1, counts.dropLast().max() ?? 0))
+            let maximum = newer + fraction * (older - newer)
+            HStack(spacing: 0) {
+                ForEach(chart.strip) { day in
+                    let active = day.id == selected
+                    Button { model.selectDay(day.id) } label: {
+                        VStack(spacing: 3) {
+                            CharacterMeter(value: min(1, Double(day.count) / maximum), columns: 14, rows: 12,
+                                           vertical: true, ink: active ? p.ink : p.soft,
+                                           accent: p.ink).frame(height: 60)
+                            Text(day.label).font(mono(10, active ? .bold : .regular))
+                                .frame(width: day.label.count > 2 ? 38 : 26, height: 14)
+                                .foregroundStyle(active ? p.base : p.soft)
+                                .background(active ? p.ink : Color.clear)
+                                .opacity(labelOpacity(day, fraction: fraction, column: column))
+                        }
+                        .padding(.horizontal, 3.5)
+                        .frame(width: column)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).help(day.tooltip).accessibilityLabel(day.tooltip)
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                    .accessibilityHidden(fraction == 0 && day.id == chart.strip.first?.id)
+                }
+            }
+            .frame(width: 8 * column)
+            .offset(x: x)
+            .frame(width: area.size.width, alignment: .leading)
+            .clipped()
+            .contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    guard column > 0, dragStart.wrappedValue != nil || abs(value.translation.width) >= 3 else { return }
+                    let start = dragStart.wrappedValue ?? chart.offset
+                    if dragStart.wrappedValue == nil { dragStart.wrappedValue = start }
+                    chart.move(to: start + value.translation.width / column)
+                }
+                .onEnded { value in
+                    defer { dragStart.wrappedValue = nil }
+                    guard column > 0 else { return }
+                    if dragStart.wrappedValue != nil || abs(value.translation.width) >= 3 {
+                        chart.move(to: (dragStart.wrappedValue ?? chart.offset) + value.translation.width / column)
+                    } else {
+                        let index = Int(floor((value.location.x - x) / column))
+                        if chart.strip.indices.contains(index) { model.selectDay(chart.strip[index].id) }
+                    }
+                })
+            .background {
+                if model.panelOpened != nil {
+                    ChartTrackpad(model: model).allowsHitTesting(false)
+                }
+            }
+        }.frame(height: 77)
+    }
+}
+
 struct DashboardView: View {
     @ObservedObject var model: Dashboard
     @Environment(\.colorScheme) private var system
@@ -88,8 +214,8 @@ struct DashboardView: View {
                     .font(mono(14, .bold))
             }
             Spacer()
-            if history && model.page == .usage {
-                Button("今天") { model.selected = nil }.buttonStyle(.plain).foregroundStyle(p.ink)
+            if model.page == .usage {
+                TodayButton(chart: model.chart, model: model, history: history).foregroundStyle(p.ink)
             }
             if model.page != .txray {
                 Button { model.openTxray() } label: {
@@ -134,25 +260,8 @@ struct DashboardView: View {
                 FlockView(ink:p.ink, opened:model.panelOpened,
                           motion: !still)
             }
-            let days = model.days
-            let maxValue = Double(max(1, days.map(\.count).max() ?? 0))
-            HStack(spacing: 7) {
-                ForEach(days) { d in
-                    let last = d.id == days.last?.id
-                    let tooltip = "\(Format.date(d.id,"M月d日")) · \(d.count.formatted()) tokens"
-                    Button {
-                        model.selected = Calendar.current.isDateInToday(d.id) ? nil : d.id
-                    } label: {
-                        VStack(spacing: 3) {
-                            CharacterMeter(value: Double(d.count) / maxValue, columns: 14, rows: 12,
-                                           vertical:true, ink:last ? p.ink : p.soft,
-                                           accent:p.ink).frame(height: 60)
-                            Text(Format.date(d.id,"dd")).font(mono(10,last ? .bold : .regular))
-                                .foregroundStyle(last ? p.ink : p.soft)
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).help(tooltip).accessibilityLabel(tooltip)
-                }
-            }
+            UsageChart(chart: model.chart, model: model,
+                       selected: Calendar.current.startOfDay(for: model.asOf), p: p)
         }.padding(.vertical, 2)
     }
 
@@ -405,7 +514,7 @@ struct DashboardView: View {
             reminderOptions
             budgetOptions
             section("统计与提醒", "INFO")
-            Text("本机用量每分钟更新，含缓存。点日期或柱形回看历史，悬停查看精确数值。联网时每 15 分钟查询 AGY 额度，每 5 分钟检查 X 公告。额外公告不会改动账户重置时间。")
+            Text("本机用量每分钟更新，含缓存。双指滑动或鼠标拖动平移柱状图，单击选日期，悬停看精确用量。联网时每 15 分钟查询 AGY 额度，每 5 分钟检查 X 公告。额外公告不会改动账户重置时间。")
             Spacer(minLength:0)
             HStack {
                 Button("[ 退出 TokenBar ]") { NSApp.terminate(nil) }.buttonStyle(.plain)

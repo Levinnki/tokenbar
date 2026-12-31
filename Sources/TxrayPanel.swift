@@ -2,13 +2,16 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+// Use the property wrapper on Command Line Tools installations without SwiftUIMacros.
+private typealias PanelState<Value> = SwiftUI.State<Value>
+
 @MainActor struct TxrayPanel: View {
     @ObservedObject var model: Dashboard
     let p: Palette
     private var data: TxraySnapshot { model.proxy }
-    @State private var inspecting = false
-    @State private var original: String?
-    @State private var askingToTest = false
+    @PanelState private var inspecting = false
+    @PanelState private var original: String?
+    @PanelState private var askingToTest = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
