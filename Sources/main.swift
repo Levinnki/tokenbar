@@ -37,7 +37,14 @@ import UserNotifications
         timer?.tolerance = 4
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reload),
                          name: NSWorkspace.didWakeNotification, object: nil)
+        if CommandLine.arguments.contains("--txray") || CommandLine.arguments.contains("--txray-test") {
+            DispatchQueue.main.async {
+                self.showPanel(txray: true, test: CommandLine.arguments.contains("--txray-test"))
+            }
+        }
     }
+
+    func applicationWillTerminate(_ notification: Notification) { ManagedSubprocesses.shutdown() }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                              withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -80,6 +87,10 @@ import UserNotifications
     @objc private func tick() { model.refresh() }
     @objc func reload() { model.refresh(manual: true) }
     @objc private func toggleLocalOnly() { model.localOnly.toggle() }
+    @objc private func showTxray() {
+        // Let the status menu finish tracking before presenting the popover.
+        DispatchQueue.main.async { self.showPanel(txray: true) }
+    }
     @objc private func openTxray(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: .init())
@@ -95,9 +106,9 @@ import UserNotifications
         model.page = .usage
     }
 
-    private func showPanel() {
+    private func showPanel(txray: Bool = false, test: Bool = false) {
         guard let button = status.button else { return }
-        model.page = .usage
+        if txray { model.openTxray(test: test) } else { model.page = .usage }
         model.selected = nil
         model.panelOpened = Date()
         if Date().timeIntervalSince(model.readout?.updated ?? .distantPast) > 5 { model.refresh() }
@@ -114,6 +125,8 @@ import UserNotifications
             let local = menu.addItem(withTitle: "仅本机模式", action: #selector(toggleLocalOnly), keyEquivalent: "")
             local.target = self
             local.state = model.localOnly ? .on : .off
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Txray · 协议、配置与测试…", action: #selector(showTxray), keyEquivalent: "").target = self
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "net.txray.macos") {
                 let item = menu.addItem(withTitle: "打开 Txray 控制中心…", action: #selector(openTxray(_:)), keyEquivalent: "")
                 item.representedObject = url
