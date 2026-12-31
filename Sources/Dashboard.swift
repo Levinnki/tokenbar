@@ -1,0 +1,255 @@
+import AppKit
+import SwiftUI
+import ServiceManagement
+
+extension Source {
+    var title: String {
+        switch self {
+        case .agy: return "AGY"
+        case .codex: return "GPT · Codex"
+        case .volcano: return "火山网关"
+        }
+    }
+}
+
+extension Report {
+    var total: Counts {
+        Counts(day: agy.day + codex.day + volcano.day,
+               week: agy.week + codex.week + volcano.week,
+               month: agy.month + codex.month + volcano.month)
+    }
+    func counts(_ source: Source) -> Counts {
+        switch source {
+        case .agy: return agy
+        case .codex: return codex
+        case .volcano: return volcano
+        }
+    }
+}
+
+enum Format {
+    static func token(_ count: Int64) -> String {
+        if count < 10_000 { return String(count) }
+        let yi = count >= 100_000_000
+        let scaled = Double(count) / (yi ? 100_000_000 : 10_000)
+        return String(format: scaled >= 1000 ? "%.0f" : (scaled >= 100 ? "%.1f" : "%.2f"), scaled)
+            + (yi ? "亿" : "万")
+    }
+    static func money(_ value: Double) -> String { String(format: "¥%.2f", value) }
+    static func date(_ value: Date, _ format: String) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = format
+        return f.string(from: value)
+    }
+    static func percent(_ fraction: Double) -> String {
+        if fraction > 0 && fraction < 0.005 { return "<1%" }
+        return String(format: "%.0f%%", fraction * 100)
+    }
+}
+
+struct DayPoint: Identifiable {
+    let id: Date
+    let count: Int64
+}
+
+@MainActor final class Dashboard: ObservableObject {
+    @Published var readout: Readout?
+    @Published var weekly: [Quota] = []
+    @Published var inbox = Inbox()
+    @Published var page: Page = .usage
+    @Published var panelOpened: Date?
+    @Published var theme = Theme.system {
+        didSet { UserDefaults.standard.set(theme.rawValue, forKey: "style") }
+    }
+    @Published var connection = ConnectionHealth()
+    @Published var fetching = false
+    @Published var lastFeedSuccess: Date?
+    private var lastFetch = Date.distantPast
+    private var useBackup = false
+    private var retry: Task<Void, Never>?
+    private var lastTrim = ""
+    @Published var loading = false
+    @Published var checking = false
+    @Published var selected: Date?
+    @Published var monthly = ""
+    @Published var perYi = ""
+    @Published var service = SMAppService.mainApp.status
+    @Published var warning = ""
+    @Published var showTotal: Bool {
+        didSet { UserDefaults.standard.set(showTotal, forKey: "showTotal"); updateStatus?() }
+    }
+    @Published var budget: Double
+    @Published var price: Double
+    var updateStatus: (() -> Void)?
+    private var lastCheck = Date.distantPast
+    private let reader = MeterReader()
+    private let queue = DispatchQueue(label: "TokenBar.usage", qos: .utility)
+    private var cal: Calendar { Calendar(identifier: .gregorian) }
+
+    init() {
+        let defaults = UserDefaults.standard
+        theme = Theme(rawValue: defaults.string(forKey: "style") ?? "") ?? .system
+        lastFeedSuccess = defaults.object(forKey: "feedDate") as? Date
+        if let data = defaults.data(forKey: "noticeInbox"),
+           var saved = try? JSONDecoder().decode(Inbox.self, from: data) {
+            saved.update([], now: Date())
+            inbox = saved
+        }
+        showTotal = (defaults.object(forKey: "showTotal") as? Bool) ?? true
+        budget = defaults.double(forKey: "budget") > 0 ? defaults.double(forKey: "budget") : 3000
+        price = defaults.double(forKey: "price") > 0 ? defaults.double(forKey: "price") : 15
+        if let data = defaults.data(forKey: "agyWeekly"),
+           let quotas = try? JSONDecoder().decode([Quota].self, from: data),
+           let checked = quotas.first?.checked, Date().timeIntervalSince(checked) < 86400 {
+            weekly = quotas
+            lastCheck = checked
+        }
+    }
+
+    var asOf: Date {
+        let now = readout?.updated ?? Date()
+        guard let selected, selected < cal.startOfDay(for: now) else { return now }
+        return cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: selected))!.addingTimeInterval(-0.001)
+    }
+
+    func report(at date: Date) -> Report {
+        summarize(readout?.samples ?? [], now: date, timeZone: .current, monthlyYuan: budget, pricePerYi: price)
+    }
+
+    var days: [DayPoint] {
+        let end = cal.startOfDay(for: asOf)
+        let first = cal.date(byAdding: .day, value: -6, to: end)!
+        var counts: [Date: Int64] = [:]
+        let cutoff = asOf
+        for sample in readout?.samples ?? [] where sample.at >= first && sample.at <= cutoff {
+            counts[cal.startOfDay(for: sample.at), default: 0] += sample.tokens
+        }
+        return (0..<7).map {
+            let day = cal.date(byAdding: .day, value: $0, to: first)!
+            return DayPoint(id: day, count: counts[day] ?? 0)
+        }
+    }
+
+    func step(_ n: Int) {
+        let day = cal.date(byAdding: .day, value: n, to: cal.startOfDay(for: asOf))!
+        selected = cal.isDateInToday(day) ? nil : day
+    }
+
+    enum Page { case usage, inbox, preferences }
+    enum Theme: String, CaseIterable {
+        case system = "跟随系统", day = "白天", night = "黑夜"
+        var icon: String {
+            switch self { case .system: return "circle.lefthalf.filled"; case .day: return "sun.max.fill"; case .night: return "moon.stars.fill" }
+        }
+        var next: Theme { switch self { case .system: return .day; case .day: return .night; case .night: return .system } }
+    }
+
+    var offline: Bool { !connection.blocked.isEmpty }
+    var inFlight: Bool { checking || fetching }
+
+    func openInbox() {
+        page = .inbox
+        if !offline {
+            for item in inbox.items { inbox.markRead(item.id) }
+            saveInbox()
+        }
+    }
+
+    private func saveInbox() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(inbox), forKey: "noticeInbox")
+        updateStatus?()
+    }
+
+    func launchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+            warning = ""
+        } catch { warning = "更改登录项失败，请在系统设置中检查。" }
+        service = SMAppService.mainApp.status
+    }
+
+    func refresh(manual: Bool = false) {
+        if !loading {
+            loading = true
+            queue.async { [reader] in
+                let result = reader.scan()
+                DispatchQueue.main.async {
+                    self.readout = result
+                    self.loading = false
+                    self.updateStatus?()
+                }
+            }
+        }
+        let now = Date()
+        if Pacific.day(now) != lastTrim {
+            lastTrim = Pacific.day(now)
+            inbox.update([], now: now)
+            saveInbox()
+        }
+        if !checking && (manual || now.timeIntervalSince(lastCheck) >= 900) { fetchQuota() }
+        if !fetching && (manual || now.timeIntervalSince(lastFetch) >= 299) { fetchNews(Channel.allCases) }
+    }
+
+    private static let quotaKey = "AGY 额度"
+
+    private func fetchQuota() {
+        checking = true
+        lastCheck = Date()
+        DispatchQueue.global(qos: .utility).async {
+            let result = try? requestAgyQuotas()
+            DispatchQueue.main.async {
+                self.checking = false
+                if let result {
+                    self.weekly = result
+                    UserDefaults.standard.set(try? JSONEncoder().encode(result), forKey: "agyWeekly")
+                }
+                self.connection.record(Self.quotaKey, success: result != nil)
+                self.finishRefresh()
+            }
+        }
+    }
+
+    private func fetchNews(_ channels: [Channel]) {
+        fetching = true
+        if channels.count == Channel.allCases.count { lastFetch = Date() }
+        let backup = useBackup
+        Task {
+            let result = await FeedClient.fetch(channels, backup: backup)
+            fetching = false
+            useBackup = !result.failed.isEmpty && !backup
+            for channel in channels {
+                connection.record(channel.name, success: !result.failed.contains(channel))
+            }
+            if Channel.allCases.allSatisfy({ connection.attempts[$0.name] == nil }) {
+                lastFeedSuccess = Date()
+                UserDefaults.standard.set(lastFeedSuccess, forKey: "feedDate")
+            }
+            inbox.update(result.posts, now: Date())
+            if page == .inbox && !offline { openInbox() } else { saveInbox() }
+            finishRefresh()
+        }
+    }
+
+    func reconnect() {
+        retry?.cancel()
+        retry = nil
+        if !checking && connection.attempts[Self.quotaKey] != nil { fetchQuota() }
+        let failed = Channel.allCases.filter { connection.attempts[$0.name] != nil }
+        if !fetching && !failed.isEmpty { fetchNews(failed) }
+    }
+
+    private func finishRefresh() {
+        updateStatus?()
+        guard !inFlight else { return }
+        retry?.cancel()
+        guard connection.highest > 0 else { return }
+        let delay: UInt64 = offline ? 60 : 15
+        retry = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) }
+            catch { return }
+            self?.reconnect()
+        }
+    }
+}

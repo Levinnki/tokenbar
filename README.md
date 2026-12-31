@@ -1,0 +1,95 @@
+# TokenBar
+
+在 macOS 菜单栏查看 **Codex、Antigravity 和 OpenCode 火山网关** 的本机 Token 用量、账户额度与重置预告。每个人在自己的 Mac 上运行，无需部署服务器或配置 TokenBar 账号。
+
+<p align="center">
+  <img src="docs/light.png" alt="日间模式下的七日用量、未读预告和 OpenAI 字符图案" width="46%">
+  <img src="docs/dark.png" alt="夜间模式下的额度、月余额和 Antigravity 字符图案" width="46%">
+</p>
+
+上图使用合成数据。公告日期、用量和金额仅作界面示例。
+
+## 从源码安装
+
+需要 **macOS 14 或更高版本** 和 Apple Command Line Tools。已在 Apple Silicon 上验证。仓库提供源码和构建脚本，应用在本机编译并临时签名。构建无需 T3 Code、Homebrew 或额外的 Swift 包。
+
+> **使用前先检查 AGY。** 当前面板会调用 `~/.local/bin/agy usage --json`，并通过第三方 RSS 镜像查询 X 公告。即使只使用 Codex，缺少 AGY、未登录、无法获取周额度或任一公告源连续失败三次，面板都会显示网络错误。此时仍可用下方的 `--report` 查看本地数据。
+
+1. 在终端运行 `xcode-select -p`。如果没有开发工具，运行 `xcode-select --install`，等待安装完成。
+2. 在自己的 Mac 上安装并登录 Antigravity CLI，确认 `"$HOME/.local/bin/agy" usage --json` 能返回周额度。如果已安装在其他位置，可以在上述路径创建指向本机可信 `agy` 可执行文件的符号链接。无需把凭据放进项目。
+3. 在一个还没有 `tokenbar` 子目录的目录里运行以下命令。
+
+```zsh
+git clone https://github.com/Levinnki/tokenbar.git &&
+cd tokenbar &&
+./build.zsh &&
+mkdir -p "$HOME/Applications" &&
+ditto .build/TokenBar.app "$HOME/Applications/TokenBar.app" &&
+open "$HOME/Applications/TokenBar.app"
+```
+
+也可以[下载源码 ZIP](https://github.com/Levinnki/tokenbar/archive/refs/heads/main.zip)，解压后在终端进入 `tokenbar-main` 目录，从 `./build.zsh` 那一行开始执行。首次安装前如果目标位置已有同名应用，请先核对并备份。
+
+4. 单击菜单栏 `[=]`，打开设置，按自己的合同修改火山预算和单价，按需开启「登录 Mac 时自动启动」。应用没有 Dock 图标。
+
+**更新**时先在菜单栏右键退出 TokenBar。用 Git 安装的用户可在项目目录执行 `git pull --ff-only`，然后从 `./build.zsh` 开始重新构建、复制并打开。卸载时先关闭登录启动，再退出并移除 `~/Applications/TokenBar.app`。无需删除任何模型工具的会话目录。
+
+## 本机数据与排查
+
+TokenBar 读取当前 macOS 用户目录下的记录，不会把本机用量或对话内容发送到 GitHub 或公告镜像。每台 Mac 独立统计，AGY 与 Codex 周额度对应各自登录的账号。公告镜像会收到获取公开帖子的网络请求。
+
+| 数据源 | 默认读取位置 |
+| --- | --- |
+| Codex | `~/.codex/sessions/` 和 `~/.codex/archived_sessions/` |
+| Antigravity | `~/.gemini/antigravity-cli/conversations/` 和 `~/.t3/userdata/providers/antigravity/*/antigravity-acp/conversations/` |
+| OpenCode 火山网关 | `~/.local/share/opencode/opencode.db` 中提供商标识为 `volcengine` 的记录 |
+
+缺少对应会话文件时该项显示不可用。若工具使用了自定义目录，当前版本不会自动发现它。只想查看本机汇总或排查面板故障，可运行下面的命令。它会读取本机记录和已缓存的额度与公告，无需在线查询。
+
+```zsh
+"$HOME/Applications/TokenBar.app/Contents/MacOS/TokenBar" --report
+```
+
+## 使用
+
+菜单栏固定显示 `[=]`，旁边是今天三项的合计。单击打开面板，点七日柱状图或日期箭头回看历史，悬停查看精确数值。右键可刷新或退出。面板顶部的外观按钮可在跟随系统、白天、黑夜之间循环，设置中也可以直接选择。
+
+展开面板后，OpenAI 和 Antigravity 的立体 ASCII 标志在同一位置轮流出现。标志沿竖轴缓慢单向旋转，字符轻微起伏，散成鸟群后再聚成下一枚。每 7.2 秒切换，目标 60 帧/秒。收起面板会停止绘制，开启「减弱动态效果」后标志保持静止。斜线 [/]、井号 [#] 和加号 [+] 分别代表 AGY、GPT 和火山，字符条越长表示剩余额度越多。设置中还能隐藏合计、更改火山单价和预算，或管理登录启动。
+
+## X 额外重置公告
+
+- 菜单栏的 ! 和面板里的黑白反显提示代表有未读公告。点今日合计下方的预告卡片进入公告页，日期、发布者、原文节选与 X 原帖链接会显示在一起，查看后清除未读标记。关闭面板、重启和普通刷新都不会把未查看的公告标为已读。仅保留今天和接下来安排的日期。
+- 运行期间每 5 分钟通过公开 RSS 镜像检查 [Tibo](https://x.com/thsottiaux)、[Google Antigravity](https://x.com/antigravity) 和 [Varun Mohan](https://x.com/_mohansolo) 的帖子和回复。也可手动刷新。使用 www.nitter.cf，失败时轮换 www.xitter.cf。镜像可能延迟或不可用，既不需要 X 登录，也不会把用量记录发给镜像。
+- 识别英文明确预告和常见简写，按美国太平洋时间（PT）计算发帖日、明天及到期边界。按服务和日期去重。公告页显示该日期覆盖的本地时间范围，不能据此推断具体执行时刻。图片、玩笑、评论、撤回、未给日期或表述模糊的消息可能误判或漏报，请核对原帖。
+- AGY 还会临时刷新额度。最近 30 天内识别到的最新即时公告单独显示，不触发未来日期提醒。所有额外公告都不更改服务商返回的周重置时间。火山仅显示本地用量和预算。
+- 各账号和 AGY 额度查询分别计算失败次数，前两次失败后约 15 秒重试。任一来源连续 3 次超时、不可用或返回无效数据后，隐藏菜单栏合计、模糊并锁定原面板，显示网络错误、「重新连接」和退出按钮。每分钟自动重试，失败来源恢复后解除遮罩。有正常响应但没有新消息视为成功。
+
+## 统计范围
+
+使用 Mac 当前时区和公历。每天从 00:00 开始，每周从周一开始，每月从 1 日开始。历史视图中的周、月用量截至所选日末。服务商周额度始终为最近取得的账户快照，重置时间使用本地时间。过期快照显示「待更新」。周额度与本机自然周用量的起止时间可能不同。
+
+| 来源 | 本机用量 | 余额 |
+| --- | --- | --- |
+| AGY | 按 Antigravity CLI 和 T3 Antigravity ACP 的会话库中步骤元数据估算。含新输入、读取缓存和输出。缺少计数的回复按存储长度每 3 字节约 1 token 估算，可能漏掉上下文。 | 通过本机 `agy usage --json` 获取各模型组返回的周剩余比例。 |
+| GPT · Codex | 读取 Codex 本地会话和归档的 JSONL 及 Zstandard 压缩文件，包含使用同一目录的 T3。跳过重复累计值，优先计本次调用的总数。 | 最新用量事件中 10080 分钟窗口的剩余百分比。 |
+| 火山网关 | 从 OpenCode v2 的 SQLite 库按 `volcengine` 和消息类型过滤，含回复及压缩调用。累加输入、输出、推理和缓存读写。 | 按本地记录和统一单价估算。历史视图也使用当前设置。 |
+
+默认月预算 3000 元，每亿 token 15 元，共 200 亿 token。火山仅计算自然月余额，每月 1 日按本地时间重新起算。剩余 token 按月初额度减去本月用量计算，剩余金额按月预算减去本月花费计算，两者最低显示 0。本周用量仍按周一统计，跨月时只扣当月部分。金额和余额为本机估算，以服务商账单为准。其他设备、ChatGPT 网页和未写入本机日志的请求不在统计中。
+
+本机每分钟检查更新，只重新解析变化的文件。AGY 每 15 分钟查询一次，手动刷新会重新查询。程序以只读方式打开用量库，不读取密钥文件，不另存会话内容。设置、AGY 最近一次周额度快照、匹配到的公开公告及已读状态保存在本机偏好设置中。相关工具的本地格式发生变化时可能需要更新解析器。
+
+## 开发
+
+在安装 Apple Command Line Tools 的 Mac 上，以下命令都可离线执行。
+
+```zsh
+/usr/bin/python3 -B -m unittest discover -v
+./build.zsh
+.build/TokenBar.app/Contents/MacOS/TokenBar --report
+```
+
+测试使用临时合成数据。`--report` 只打印汇总、已缓存的限额、重置预告和警告，追加 `--live-quota` 会通过 AGY 命令刷新查询。运行应用可用 `open .build/TokenBar.app`，同一时间仅保留一个实例。用已安装的可执行程序加 `--login-status` 检查 macOS 登录项，首次运行可加 `--enable-login` 注册。
+
+依赖为系统框架、SQLite 与 [Zstandard 1.5.7](https://github.com/facebook/zstd/tree/v1.5.7/build/single_file_libs) 的只解压源码。Vendor/zstd 中包含上游脚本生成的 zstddeclib.c、配套头文件和 BSD 许可证。
+
+标志按 [OpenAI](https://openai.com/favicon.svg) 与 [Google Antigravity](https://antigravity.google/favicon.svg) 的轮廓转写为字符，仅用于标识数据来源。TokenBar 是本机独立工具。
