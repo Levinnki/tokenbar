@@ -1,27 +1,77 @@
 #include "LogReader.h"
 #include <stdio.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include "zstd.h"
 
-// Keep bounded memory even when a rollout contains multi-megabyte tool outputs.
-// Swift validates the top-level event and the nested type after this cheap filter.
-static void lines(const unsigned char *p, size_t n, unsigned char *line, size_t *used,
+#define MAX_LINE (1024u * 1024u)
+
+typedef struct {
+    size_t used, start;
+    int compact, quoted, escaped, digits, skip, invalid;
+} LineState;
+
+// Large Claude replies and Codex instructions can be megabytes long, with
+// counters after the text. Keep the surrounding JSON, replacing very long
+// strings with "". Track escapes even when a string spans input blocks.
+// The first pass can read and compact the existing prefix in place.
+static void compactStrings(LineState *s, unsigned char *line, const unsigned char *p, size_t n) {
+    for (size_t i = 0; i < n && !s->invalid; i++) {
+        unsigned char c = p[i];
+        if (s->quoted) {
+            // Reject malformed escapes/control bytes even inside omitted text.
+            if (c < 0x20 || (s->digits && !isxdigit(c)) ||
+                (s->escaped && !strchr("\"\\/bfnrtu", c))) {
+                s->invalid = 1;
+                return;
+            }
+            if (s->digits) s->digits--;
+            if (s->escaped && c == 'u') s->digits = 4;
+            if (!s->escaped && c == '"') {
+                s->quoted = s->skip = 0;
+            } else {
+                s->escaped = !s->escaped && c == '\\';
+                if (s->used - s->start >= 2048) {
+                    s->used = s->start;
+                    s->skip = 1;
+                }
+                if (s->skip) continue;
+            }
+        } else if (c == '"') {
+            s->quoted = 1;
+            s->start = s->used + 1;
+        }
+        if (s->used < MAX_LINE) line[s->used++] = c;
+        else s->invalid = 1;
+    }
+}
+
+static void lines(const unsigned char *p, size_t n, unsigned char *line, LineState *s,
                   void *context, TokenLine callback) {
-    const size_t limit = 65536;
     while (n) {
         const unsigned char *end = memchr(p, '\n', n);
         size_t size = end ? (size_t)(end - p) : n;
-        if (*used <= limit && size <= limit - *used) {
-            memcpy(line + *used, p, size);
-            *used += size;
+        if (!s->compact && s->used + size <= 65536) {
+            memcpy(line + s->used, p, size);
+            s->used += size;
         } else {
-            *used = limit + 1;
+            if (!s->compact) {
+                size_t prefix = s->used;
+                s->used = 0;
+                s->compact = 1;
+                compactStrings(s, line, line, prefix);
+            }
+            compactStrings(s, line, p, size);
         }
         if (!end) break;
-        if (*used <= limit && memmem(line, *used, "\"token_count\"", 13))
-            callback(context, line, *used);
-        *used = 0;
+        // Swift validates event type and shape before counting.
+#define HAS(text) memmem(line, s->used, text, sizeof(text) - 1)
+        if (!s->invalid && (HAS("\"token_count\"") || HAS("\"turn_context\"") ||
+                             HAS("\"session_meta\"") || HAS("\"usage\"")))
+            callback(context, line, s->used);
+#undef HAS
+        *s = (LineState){0};
         n -= size + 1;
         p = end + 1;
     }
@@ -32,13 +82,14 @@ int readTokenLines(const char *path, int compressed, void *context, TokenLine ca
     if (!file) return 0;
     int success = 0;
     const size_t block = 131072;
-    unsigned char *area = malloc(block * 3);
+    unsigned char *area = malloc(block * 2 + MAX_LINE);
     ZSTD_DStream *stream = compressed ? ZSTD_createDStream() : NULL;
     if (!area || (compressed && (!stream || ZSTD_isError(ZSTD_initDStream(stream))))) goto finish;
-    size_t used = 0, length = 0, remaining = compressed;
+    LineState state = {0};
+    size_t length = 0, remaining = compressed;
     while ((length = fread(area, 1, block, file))) {
         if (!compressed) {
-            lines(area, length, area + 2*block, &used, context, callback);
+            lines(area, length, area + 2*block, &state, context, callback);
             continue;
         }
         ZSTD_inBuffer in = {area, length, 0};
@@ -46,10 +97,10 @@ int readTokenLines(const char *path, int compressed, void *context, TokenLine ca
             ZSTD_outBuffer out = {area + block, block, 0};
             remaining = ZSTD_decompressStream(stream, &out, &in);
             if (ZSTD_isError(remaining)) goto finish;
-            lines(out.dst, out.pos, area + 2*block, &used, context, callback);
+            lines(out.dst, out.pos, area + 2*block, &state, context, callback);
         }
     }
-    if (used) lines((const unsigned char *)"\n", 1, area + 2*block, &used, context, callback);
+    if (state.used || state.compact) lines((const unsigned char *)"\n", 1, area + 2*block, &state, context, callback);
     success = !ferror(file) && remaining == 0;
 finish:
     if (stream) ZSTD_freeDStream(stream);

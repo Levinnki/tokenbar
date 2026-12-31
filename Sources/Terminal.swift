@@ -186,12 +186,15 @@ struct DashboardView: View {
             top
             switch model.page {
             case .usage:
-                if let data = model.readout {
-                    let report = model.report(at: model.asOf)
+                if let data = model.visible {
+                    let report = model.summary
                     hero(report,data)
-                    counts(report,data)
-                    limits(data)
-                    budget(report,data)
+                    counts
+                    if showAGY || showCodex { limits(data) }
+                    if let row = model.details.first(where: { $0.balance != nil }),
+                       let plan = model.catalog[row.id].plan, let balance = row.balance {
+                        budget(row.name, plan, balance)
+                    }
                     Spacer(minLength: 0)
                     footer(data)
                 } else {
@@ -201,11 +204,24 @@ struct DashboardView: View {
                 }
             case .inbox: inbox
             case .preferences: preferences
+            case .details: ModelPanel(model: model, p: p)
+            case .services: ServicesPanel(model: model, p: p)
             case .txray: TxrayPanel(model: model, p: p)
             }
         }
         .padding(.horizontal, 18).padding(.vertical, 14)
         .frame(width: 454, height: 632, alignment: .top)
+    }
+
+    private var pageTitle: String {
+        switch model.page {
+        case .usage: return "TOKENBAR"
+        case .txray: return "Txray · 协议、配置与测试"
+        case .preferences: return "设置"
+        case .inbox: return "X 重置公告"
+        case .details: return "模型明细"
+        case .services: return "服务来源"
+        }
     }
 
     private var top: some View {
@@ -218,7 +234,7 @@ struct DashboardView: View {
                 Text("TOKENBAR").tracking(1.25).font(mono(15, .heavy))
             } else {
                 Key(symbol:"chevron.left", hint:"返回用量") { model.page = .usage }
-                Text(model.page == .txray ? "Txray · 协议、配置与测试" : (model.page == .preferences ? "设置" : "X 重置公告"))
+                Text(pageTitle)
                     .font(mono(14, .bold))
             }
             Spacer()
@@ -257,7 +273,7 @@ struct DashboardView: View {
                         Text(Format.date(model.asOf, history ? "yyyy/MM/dd" : "MM/dd E")).font(mono(12, .medium))
                         Key(symbol: "chevron.right", hint: "后一天") { model.step(1) }.disabled(!history)
                     }.foregroundStyle(p.ink)
-                    Text(data.missing.count == 3 ? "—" : Format.token(report.total.day))
+                    Text(model.hasUsage ? Format.token(report.total.day) : "—")
                         .font(mono(35,.heavy)).lineLimit(1).minimumScaleFactor(0.7)
                         .help("\(report.total.day.formatted()) tokens")
                     Text(history ? "当日合计 / TOKENS" : "今日合计 / TOKENS")
@@ -309,35 +325,52 @@ struct DashboardView: View {
         }.buttonStyle(.plain).help("查看公告和 X 原帖")
     }
 
-    private func counts(_ report: Report, _ data: Readout) -> some View {
-        Grid(horizontalSpacing: 0, verticalSpacing: 8) {
-            GridRow {
-                Text(history ? "截至所选日" : "来源").gridColumnAlignment(.leading)
-                Text(history ? "当日" : "今日")
-                Text(history ? "当周" : "本周")
-                Text(history ? "当月" : "本月")
+    private var counts: some View {
+        let rows = model.details
+        return VStack(spacing: 6) {
+            HStack(spacing: 0) {
+                Button { model.openDetails() } label: {
+                    Text(rows.count > 4 ? "模型明细 ›  ↕ \(rows.count)" : "模型明细 ›").font(mono(11,.bold))
+                }.buttonStyle(.plain).help("查看各来源、模型的日 / 周 / 月用量")
+                Spacer(minLength: 0)
+                Text(history ? "当日" : "今日").frame(width: 90, alignment: .trailing)
+                Text(history ? "当周" : "本周").frame(width: 90, alignment: .trailing)
+                Text(history ? "当月" : "本月").frame(width: 90, alignment: .trailing)
             }.font(mono(11,.medium)).foregroundStyle(p.soft)
-            ForEach(Source.allCases, id: \.self) { source in
-                let c = report.counts(source)
-                let absent = data.missing.contains(source)
-                GridRow {
-                    HStack(spacing: 7) {
-                        Text(source == .agy ? "[/]" : source == .codex ? "[#]" : "[+]")
-                            .foregroundStyle(p.soft).font(mono(11,.semibold))
-                        Text(source == .agy ? "AGY ≈" : source.title).font(mono(12,.semibold))
-                    }.frame(width: 130, alignment: .leading)
-                    cell(c.day, absent).gridColumnAlignment(.trailing)
-                    cell(c.week, absent).gridColumnAlignment(.trailing)
-                    cell(c.month, absent).gridColumnAlignment(.trailing)
-                }
+            if rows.isEmpty {
+                Button("[ 管理来源 ]  暂无可用记录") { model.page = .services }
+                    .buttonStyle(.plain).frame(height: 44)
+            } else if rows.count > 4 {
+                ScrollView { usageRows(rows) }.frame(height: 72)
+            } else {
+                usageRows(rows)
             }
         }
     }
 
-    private func cell(_ tokens: Int64, _ absent: Bool) -> some View {
-        Text(absent ? "—" : Format.token(tokens)).font(mono(12,.medium))
-            .lineLimit(1).minimumScaleFactor(0.8).frame(width: 96, alignment: .trailing)
-            .help(absent ? "本机记录不可用" : "\(tokens.formatted()) tokens")
+    private func usageRows(_ rows: [ServiceUsage]) -> some View {
+        VStack(spacing: rows.count > 3 ? 0 : 5) {
+            ForEach(rows) { row in
+                HStack(spacing: 0) {
+                    Button { model.openDetails(row.id) } label: {
+                        HStack(spacing: 6) {
+                            Text(row.id.symbol).foregroundStyle(p.soft).font(mono(11,.semibold))
+                            Text(row.name + (row.estimated ? " ≈" : "")).font(mono(12,.semibold))
+                                .truncationMode(.middle).lineLimit(1)
+                        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help(row.id.keyLabel + " · 查看模型明细")
+                    cell(row.counts.day)
+                    cell(row.counts.week)
+                    cell(row.counts.month)
+                }.frame(height: 18)
+            }
+        }
+    }
+
+    private func cell(_ tokens: Int64) -> some View {
+        Text(Format.token(tokens)).font(mono(12,.medium))
+            .lineLimit(1).minimumScaleFactor(0.8).frame(width: 90, alignment: .trailing)
+            .help("\(tokens.formatted()) tokens")
     }
 
     private func section(_ title: String, _ detail: String, mark: String = "//") -> some View {
@@ -349,19 +382,27 @@ struct DashboardView: View {
         }
     }
 
+    private var showAGY: Bool {
+        model.catalog.enabled(.agy) && (model.discovered.contains(.agy) || model.agyInstalled || !model.weekly.isEmpty)
+    }
+
+    private var showCodex: Bool {
+        model.catalog.enabled(.codex) && (model.discovered.contains(.codex) || model.visible?.codex.isEmpty == false)
+    }
+
     private func limits(_ data: Readout) -> some View {
         let now = Date()
         return VStack(spacing: 7) {
             section(history ? "当前账户剩余" : "账户剩余", "距重置  /  本地时间")
-            if model.weekly.isEmpty {
+            if showAGY && model.weekly.isEmpty {
                 quotaRow(nil, model.localOnly ? "AGY · 已暂停" : (!model.agyInstalled ? "AGY · 未安装" :
                               (model.checking ? "AGY · 查询中" : "AGY · 未获取")), at: now)
-            } else {
+            } else if showAGY {
                 ForEach(model.weekly.prefix(2), id: \.name) { item in
                     quotaRow(item, (model.usingCachedAGY ? "缓存 · " : "") + item.name, at: now)
                 }
             }
-            if data.codex.isEmpty {
+            if showCodex && data.codex.isEmpty {
                 quotaRow(nil, "Codex · 暂无快照", at: now)
             }
             ForEach(data.codex, id: \.name) { item in
@@ -398,28 +439,18 @@ struct DashboardView: View {
         }.help(q.map { $0.name + " · 快照 " + Format.date($0.checked,"M/d HH:mm") } ?? "暂无额度快照")
     }
 
-    private func budget(_ r: Report, _ data: Readout) -> some View {
-        VStack(spacing: 9) {
-            section("火山网关", "预估 · ¥\(model.price.formatted()) / 亿 tokens", mark: "++")
-            if data.missing.contains(.volcano) {
-                Text("OpenCode 数据不可用").foregroundStyle(p.soft)
-            } else {
-                monthlyBalance(r)
-            }
-        }
-    }
-
-    private func monthlyBalance(_ r: Report) -> some View {
-        VStack(spacing: 5) {
+    private func budget(_ name: String, _ plan: ServicePlan, _ balance: MonthBalance) -> some View {
+        VStack(spacing: 7) {
+            section(name, "预估 · ¥\(plan.price.formatted()) / 亿 tokens", mark: "++").lineLimit(1)
             HStack(spacing: 6) {
                 Text(history ? "当月剩余" : "本月剩余")
-                Text(Format.token(r.monthTokensLeft) + " tokens").font(mono(12,.bold))
+                Text(Format.token(balance.tokensLeft) + " tokens").font(mono(12,.bold))
                 Spacer()
-                Text("已用 " + Format.money(r.monthSpent)).foregroundStyle(p.soft).font(mono(11))
-                Text("余 " + Format.money(r.monthLeft)).fontWeight(.semibold)
+                Text("已用 " + Format.money(balance.spent)).foregroundStyle(p.soft).font(mono(11))
+                Text("余 " + Format.money(balance.left)).fontWeight(.semibold)
             }.lineLimit(1).minimumScaleFactor(0.7)
-            balanceBar(r.monthBudget > 0 ? r.monthLeft / r.monthBudget : 0)
-        }.help("自然月预算 \(Format.money(r.monthBudget))，约剩 \(r.monthTokensLeft.formatted()) tokens")
+            balanceBar(balance.left / plan.monthly)
+        }.help("自然月预算 \(Format.money(plan.monthly))，约剩 \(balance.tokensLeft.formatted()) tokens")
     }
 
     private func footer(_ data: Readout) -> some View {
@@ -552,12 +583,6 @@ struct DashboardView: View {
         }
     }
 
-    private var values: (Double, Double)? {
-        guard let a = Double(model.monthly), let b = Double(model.perYi),
-              (0.01...100_000_000).contains(a), (0.01...100_000_000).contains(b) else { return nil }
-        return (a, b)
-    }
-
     private func option(_ title: String, _ enabled: Binding<Bool>) -> some View {
         Button {
             enabled.wrappedValue.toggle()
@@ -572,33 +597,33 @@ struct DashboardView: View {
     }
 
     private var preferences: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 10) {
             displayOptions
             reminderOptions
-            budgetOptions
+            section("服务来源", "PROVIDERS", mark:"++")
+            HStack {
+                Button("[ 管理来源与月预算 › ]") { model.page = .services }
+                Spacer()
+                Button("[ 模型明细 › ]") { model.openDetails() }
+            }.buttonStyle(.plain)
+            Text("自动发现 Codex、Claude Code、AGY 和 OpenCode 中的模型，可添加自定义网关。")
+                .foregroundStyle(p.soft).fixedSize(horizontal: false, vertical: true)
             section("统计与提醒", "INFO")
-            Text("本机用量每分钟更新，含缓存。双指滑动或鼠标拖动平移柱状图，单击选日期，悬停看精确用量。联网时每 15 分钟查询 AGY 额度，每 5 分钟检查 X 公告。额外公告不会改动账户重置时间。")
+            Text("本机用量每分钟更新，含缓存。双指滑动或拖动柱状图，单击选日期。联网时每 15 分钟查询 AGY 额度，每 5 分钟检查 X 公告。").foregroundStyle(p.soft)
             Spacer(minLength:0)
             HStack {
                 Button("[ 退出 TokenBar ]") { NSApp.terminate(nil) }.buttonStyle(.plain)
                 Spacer()
                 Button {
-                    guard let (amount, rate) = values else { return }
-                    UserDefaults.standard.set(amount, forKey: "budget")
-                    UserDefaults.standard.set(rate, forKey: "price")
-                    model.budget = amount
-                    model.price = rate
                     model.page = .usage
                 } label: {
-                    Text("[ 保存并返回 ]").font(mono(12,.bold))
+                    Text("[ 完成 ]").font(mono(12,.bold))
                         .padding(.horizontal,12).padding(.vertical,7)
                         .foregroundStyle(p.base).background(p.ink)
-                }.buttonStyle(.plain).disabled(values == nil).opacity(values == nil ? 0.4 : 1)
+                }.buttonStyle(.plain)
             }
         }.controlSize(.small)
         .onAppear {
-            model.monthly = String(format: "%g", model.budget)
-            model.perYi = String(format: "%g", model.price)
             model.service = SMAppService.mainApp.status
         }
     }
@@ -636,26 +661,6 @@ struct DashboardView: View {
                 Button("打开系统设置，允许登录项") { SMAppService.openSystemSettingsLoginItems() }
             }
             if !model.warning.isEmpty { Text(model.warning).foregroundStyle(p.ink) }
-        }
-    }
-
-    private var budgetOptions: some View {
-        Group {
-            section("火山网关", "BUDGET", mark:"++")
-            HStack {
-                Text("每月预算（元）")
-                Spacer()
-                TextField("3000", text:$model.monthly).frame(width: 112).multilineTextAlignment(.trailing)
-            }
-            HStack {
-                Text("每亿 token 单价（元）")
-                Spacer()
-                TextField("15", text:$model.perYi).frame(width: 112).multilineTextAlignment(.trailing)
-            }
-            if let (amount, rate) = values {
-                Text("每月约 \(Format.token(Int64(amount * 100_000_000 / rate))) tokens。每月 1 日按本地时间重置余额。")
-                    .foregroundStyle(p.soft)
-            } else { Text("请输入 0.01 到 1 亿之间的数字。").foregroundStyle(p.ink) }
         }
     }
 }

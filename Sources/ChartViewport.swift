@@ -39,7 +39,7 @@ import Combine
                 start = interval.start
                 end = interval.end
             }
-            totals[start, default: 0] += sample.tokens
+            totals[start] = saturatingAdd(totals[start] ?? 0, sample.tokens)
         }
         let oldest = totals.keys.min() ?? today
         // Even a fresh install has a previous week to pan into.

@@ -3,31 +3,6 @@ import SwiftUI
 import ServiceManagement
 import UserNotifications
 
-extension Source {
-    var title: String {
-        switch self {
-        case .agy: return "AGY"
-        case .codex: return "GPT · Codex"
-        case .volcano: return "火山网关"
-        }
-    }
-}
-
-extension Report {
-    var total: Counts {
-        Counts(day: agy.day + codex.day + volcano.day,
-               week: agy.week + codex.week + volcano.week,
-               month: agy.month + codex.month + volcano.month)
-    }
-    func counts(_ source: Source) -> Counts {
-        switch source {
-        case .agy: return agy
-        case .codex: return codex
-        case .volcano: return volcano
-        }
-    }
-}
-
 enum Format {
     static func token(_ count: Int64) -> String {
         if count < 10_000 { return String(count) }
@@ -59,7 +34,7 @@ struct DayPoint: Identifiable {
 @MainActor final class Dashboard: ObservableObject {
     let chart = ChartViewport()
     @Published var readout: Readout? {
-        didSet { chart.update(readout, selected: selected) }
+        didSet { rebuildUsage() }
     }
     @Published var weekly: [Quota] = []
     @Published var inbox = Inbox()
@@ -94,10 +69,8 @@ struct DayPoint: Identifiable {
     @Published var loading = false
     @Published var checking = false
     @Published var selected: Date? {
-        didSet { chart.reveal(selected) }
+        didSet { chart.reveal(selected); updateSummary() }
     }
-    @Published var monthly = ""
-    @Published var perYi = ""
     @Published var service = SMAppService.mainApp.status
     @Published var warning = ""
     @Published private(set) var reminderMinimum = UserDefaults.standard.object(forKey: "codexReminderMinimum") as? Int ?? -1
@@ -123,8 +96,13 @@ struct DayPoint: Identifiable {
         }
     }
     @Published private(set) var agyInstalled = FileManager.default.isExecutableFile(atPath: agyExecutable.path)
-    @Published var budget: Double
-    @Published var price: Double
+    @Published private(set) var catalog: ServiceCatalog
+    private(set) var discovered: Set<ServiceID> = []
+    private(set) var visible: Readout?
+    private(set) var summary = Report()
+    private(set) var details: [ServiceUsage] = []
+    var services: [UsageService] { catalog.list(discovered) }
+    var hasUsage: Bool { !details.isEmpty }
     var updateStatus: (() -> Void)?
     private var lastCheck = Date.distantPast
     private let reader = MeterReader()
@@ -135,7 +113,8 @@ struct DayPoint: Identifiable {
         return calendar
     }
 
-    init() {
+    init(serviceDefaults: UserDefaults = .standard) {
+        catalog = ServiceCatalog(serviceDefaults)
         let defaults = UserDefaults.standard
         theme = Theme(rawValue: defaults.string(forKey: "style") ?? "") ?? .system
         lastFeedSuccess = defaults.object(forKey: "feedDate") as? Date
@@ -146,8 +125,6 @@ struct DayPoint: Identifiable {
         }
         showTotal = (defaults.object(forKey: "showTotal") as? Bool) ?? true
         localOnly = defaults.bool(forKey: "localOnly")
-        budget = defaults.double(forKey: "budget") > 0 ? defaults.double(forKey: "budget") : 3000
-        price = defaults.double(forKey: "price") > 0 ? defaults.double(forKey: "price") : 15
         if let data = defaults.data(forKey: "agyWeekly"),
            let quotas = try? JSONDecoder().decode([Quota].self, from: data),
            let checked = quotas.first?.checked, Date().timeIntervalSince(checked) < 86400 {
@@ -185,7 +162,62 @@ struct DayPoint: Identifiable {
     }
 
     func report(at date: Date) -> Report {
-        summarize(readout?.samples ?? [], now: date, timeZone: .current, monthlyYuan: budget, pricePerYi: price)
+        let plan = catalog[.volcano].enabled ? catalog[.volcano].plan : nil
+        return summarize(visible?.samples ?? [], now: date, timeZone: .current,
+                         monthlyYuan: plan?.monthly ?? 0, pricePerYi: plan?.price ?? 0)
+    }
+
+    private func updateSummary() {
+        let date = asOf
+        summary = report(at: date)
+        details = details(at: date)
+    }
+
+    func details(at date: Date) -> [ServiceUsage] {
+        ServiceUsage.group(visible?.samples ?? [], services: services, known: discovered,
+                           now: date, timeZone: .current)
+    }
+
+    private func rebuildUsage() {
+        var data = readout
+        discovered.removeAll(keepingCapacity: true)
+        for sample in data?.samples ?? [] { discovered.insert(sample.serviceID) }
+        if services.contains(where: { !$0.enabled }) {
+            data?.samples.removeAll { !catalog.enabled($0.serviceID) }
+        }
+        if !catalog.enabled(.codex) { data?.codex = [] }
+        if !catalog.enabled(.agy) { data?.failures[.agy] = nil }
+        if !catalog.enabled(.claude) { data?.failures[.claude] = nil }
+        visible = data
+        updateSummary()
+        chart.update(visible, selected: selected)
+    }
+
+    private func setService(_ service: UsageService?, for id: ServiceID) {
+        let wasActive = catalog.enabled(id)
+        catalog.set(service, for: id)
+        if id == .agy && !catalog.enabled(id) {
+            connection.record(Self.quotaKey, success: true)
+        }
+        rebuildUsage()
+        updateStatus?()
+        if id == .agy, !wasActive, catalog.enabled(id), !localOnly, !checking, panelOpened != nil {
+            fetchQuota()
+        }
+    }
+
+    func saveService(_ service: UsageService) {
+        setService(service, for: service.id)
+    }
+
+    func resetService(_ id: ServiceID) {
+        setService(nil, for: id)
+    }
+
+    func toggleService(_ id: ServiceID) {
+        var service = catalog[id]
+        service.enabled.toggle()
+        saveService(service)
     }
 
     var days: [DayPoint] { Array(chart.strip.suffix(7)) }
@@ -195,7 +227,14 @@ struct DayPoint: Identifiable {
         selectDay(addDays(n, to: day))
     }
 
-    enum Page { case usage, inbox, preferences, txray }
+    private(set) var focusedService: ServiceID?
+
+    func openDetails(_ id: ServiceID? = nil) {
+        focusedService = id
+        page = .details
+    }
+
+    enum Page { case usage, inbox, preferences, txray, details, services }
     let txray = TxrayService()
     @Published private(set) var proxy = TxraySnapshot()
     @Published private(set) var proxyBusy = false
@@ -299,7 +338,7 @@ struct DayPoint: Identifiable {
     }
 
     private func checkReminders() {
-        guard reminderMinimum >= 0, !sendingReminder, let quotas = readout?.codex else { return }
+        guard reminderMinimum >= 0, !sendingReminder, let quotas = visible?.codex else { return }
         let now = Date()
         let minimum = reminderMinimum
         let defaults = UserDefaults.standard
@@ -361,6 +400,7 @@ struct DayPoint: Identifiable {
     private static let quotaKey = "AGY 额度"
 
     private func fetchQuota() {
+        guard catalog.enabled(.agy) else { return }
         lastCheck = Date()
         agyInstalled = FileManager.default.isExecutableFile(atPath: agyExecutable.path)
         guard agyInstalled else {
@@ -373,7 +413,7 @@ struct DayPoint: Identifiable {
             let result = try? requestAgyQuotas()
             DispatchQueue.main.async {
                 self.checking = false
-                guard !self.localOnly else { return }
+                guard !self.localOnly, self.catalog.enabled(.agy) else { return }
                 if let result {
                     self.weekly = result
                     UserDefaults.standard.set(try? JSONEncoder().encode(result), forKey: "agyWeekly")

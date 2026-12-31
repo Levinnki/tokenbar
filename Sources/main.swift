@@ -60,17 +60,17 @@ import UserNotifications
         guard let button = status.button else { return }
         let now = Date()
         let today = model.report(at: now)
-        let ready = model.readout.map { $0.missing.count < 3 } ?? false
-        let partial = !(model.readout?.issues.isEmpty ?? true)
+        let ready = model.hasUsage
+        let partial = !(model.visible?.issues.isEmpty ?? true)
         let title = ready ? (partial ? "≈" : "") + Format.token(today.total.day) : (model.loading ? "…" : "—")
         let unread = model.inbox.unread
         let indicator = unread > 0 ? "!" : (model.failedSources.isEmpty ? "" : "?")
-        let windows = (model.readout?.codex ?? []).filter { $0.current(at: now) }
+        let windows = (model.visible?.codex ?? []).filter { $0.current(at: now) }
         let balances = windows.map { quota in
             let label = quota.windowMinutes == 300 ? "5h" : "周"
             return label + (quota.stale(at: now) ? "≈" : " ") + Format.percent(quota.remaining)
         }
-        let suffix = model.showCodex ? " " + (balances.isEmpty ? "CX —" : balances.joined(separator: "  ")) : ""
+        let suffix = model.showCodex && model.catalog.enabled(.codex) ? " " + (balances.isEmpty ? "CX —" : balances.joined(separator: "  ")) : ""
         button.title = "[=]" + indicator + (model.showTotal ? " " + title : "") + suffix
         let reminder = unread > 0 ? " · " + String(unread) + " 条未读重置公告" : ""
         let mode = model.localOnly ? "\n仅本机模式" :
@@ -78,8 +78,9 @@ import UserNotifications
         let resets = zip(windows, balances).map { quota, balance in
             "\nCodex " + balance + (quota.countdown(at: now).map { " · " + $0 + " 后重置" } ?? "")
         }.joined()
+        let sources = model.selected == nil ? model.details : model.details(at: now)
         button.toolTip = "TokenBar · 今日 " + title + " tokens" + reminder + "\n" +
-            Source.allCases.map { $0.title + "  " + (model.readout?.missing.contains($0) == false ? Format.token(today.counts($0).day) : "—") }
+            sources.map { $0.name + "  " + Format.token($0.counts.day) }
                 .joined(separator: "    ") + resets + mode
         button.setAccessibilityLabel(button.toolTip)
     }
@@ -146,19 +147,23 @@ import UserNotifications
     let model = Dashboard()
     let data = MeterReader().scan()
     model.readout = data
-    if CommandLine.arguments.contains("--live-quota") && !CommandLine.arguments.contains("--local-only") {
+    if model.catalog.enabled(.agy), CommandLine.arguments.contains("--live-quota") && !CommandLine.arguments.contains("--local-only") {
         model.weekly = try requestAgyQuotas()
     }
     if CommandLine.arguments.contains("--report") {
         struct Details: Encodable {
             let at: Date
             let report: Report
+            let services: [ServiceUsage]
+            let models: [ModelUsage]
             let limits: [Quota]
             let warnings: [String]
             let announcements: [ResetNotice]
         }
-        let details = Details(at: data.updated, report: model.report(at: data.updated),
-                              limits: model.weekly + data.codex, warnings: data.issues, announcements: model.inbox.items.map(\.notice))
+        let limits = (model.catalog.enabled(.agy) ? model.weekly : []) + (model.visible?.codex ?? [])
+        let details = Details(at: data.updated, report: model.summary, services: model.details,
+                              models: ServiceUsage.modelTotals(model.details), limits: limits,
+                              warnings: model.visible?.issues ?? [], announcements: model.inbox.items.map(\.notice))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601

@@ -17,7 +17,8 @@ struct Quota: Codable {
 struct Readout {
     var samples: [Sample] = []
     var codex: [Quota] = []
-    var issues: [String] = []
+    var failures: [Source: String] = [:]
+    var issues: [String] { Source.allCases.compactMap { failures[$0] } }
     var missing = Set<Source>()
     var updated = Date()
 }
@@ -29,7 +30,7 @@ private func isoDate(_ text: String) -> Date? {
     return try? Date.ISO8601FormatStyle().parse(text)
 }
 
-private func query(_ url: URL, _ sql: String, row: (OpaquePointer) throws -> Void) throws {
+private func withDatabase<T>(_ url: URL, _ body: (OpaquePointer) throws -> T) throws -> T {
     // An inactive WAL-mode agy file may have no sidecars. Immutable mode avoids
     // creating them. Use the regular read-only connection for live databases.
     let fm = FileManager.default
@@ -39,8 +40,12 @@ private func query(_ url: URL, _ sql: String, row: (OpaquePointer) throws -> Voi
     var db: OpaquePointer?
     let status = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
     defer { sqlite3_close(db) }
-    guard status == SQLITE_OK else { throw ReadFailure.database }
-    sqlite3_busy_timeout(db, 450)
+    guard status == SQLITE_OK, let connection = db else { throw ReadFailure.database }
+    sqlite3_busy_timeout(connection, 450)
+    return try body(connection)
+}
+
+private func rows(_ db: OpaquePointer, _ sql: String, row: (OpaquePointer) throws -> Void) throws {
     var statement: OpaquePointer?
     guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK,
           let stmt = statement else { throw ReadFailure.database }
@@ -52,6 +57,10 @@ private func query(_ url: URL, _ sql: String, row: (OpaquePointer) throws -> Voi
         default: throw ReadFailure.database
         }
     }
+}
+
+private func query(_ url: URL, _ sql: String, row: (OpaquePointer) throws -> Void) throws {
+    try withDatabase(url) { db in try rows(db, sql, row: row) }
 }
 
 // agy CLI 1.6 stores a protobuf timestamp and usage in steps.metadata.
@@ -93,8 +102,24 @@ private struct WireFields {
     }
 }
 
+// AGY CLI: CortexStepMetadata.model_info is a ModelInfo. Prefer the
+// actual name over a numeric enum. Do not infer the model from quota groups.
+private func agyModel(_ fields: WireFields, usage: [Int: Int64] = [:]) -> String? {
+    let info = fields.bytes[24].flatMap { try? WireFields($0, keep: [8, 12, 20]) }
+    for key in [8, 12, 20] {
+        guard let data = info?.bytes[key], data.count <= 160,
+              let value = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty, value.rangeOfCharacter(from: .controlCharacters) == nil else { continue }
+        return value
+    }
+    if let id = [usage[1], fields.ints[11], info?.ints[1]].compactMap({ $0 }).first(where: { $0 > 0 }) {
+        return "agy-\(id)"
+    }
+    return nil
+}
+
 func agyStep(_ data: Data) throws -> Sample? {
-    let fields = try WireFields(data, keep: [1, 9])
+    let fields = try WireFields(data, keep: [1, 9, 24])
     guard let raw = fields.bytes[9] else { return nil }
     let usage = try WireFields(raw).ints
     // 2 = fresh input, 3 = total output (including thinking), 5 = cache read.
@@ -104,33 +129,88 @@ func agyStep(_ data: Data) throws -> Sample? {
           seconds > 0 else { throw ReadFailure.format }
     let tokens = values.reduce(0, +)
     guard tokens > 0 else { return nil }
-    return Sample(source: .agy, at: Date(timeIntervalSince1970: Double(seconds)), tokens: tokens)
+    return Sample(source: .agy, at: Date(timeIntervalSince1970: Double(seconds)), tokens: tokens,
+                  providerID: "antigravity", modelID: agyModel(fields, usage: usage))
+}
+
+private func identifier(_ raw: String?) -> String? {
+    guard let raw, raw.utf8.count <= 512 else { return nil }
+    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return text.isEmpty || text.rangeOfCharacter(from: .controlCharacters) != nil ? nil : text
+}
+
+// An absent or non-string model label must not discard valid usage counters.
+private struct UsageLabel: Decodable {
+    let value: String?
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        value = identifier(try? container.decode(String.self))
+    }
+}
+
+private func columnText(_ row: OpaquePointer, _ index: Int32) -> String? {
+    guard sqlite3_column_type(row, index) == SQLITE_TEXT,
+          let raw = sqlite3_column_text(row, index) else { return nil }
+    let size = Int(sqlite3_column_bytes(row, index))
+    guard (1...512).contains(size) else { return nil }
+    return identifier(String(decoding: UnsafeBufferPointer(start: raw, count: size), as: UTF8.self))
+}
+
+func opencodeSamples(_ url: URL) throws -> [Sample] {
+    try withDatabase(url) { try opencodeRows($0) }
+}
+
+private func opencodeRows(_ db: OpaquePointer) throws -> [Sample] {
+    // Check the schema explicitly. A locked or damaged modern table should
+    // never fall back to stale legacy totals during a migration.
+    var modern = false
+    try rows(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_message'") { _ in
+        modern = true
+    }
+    let table = modern ? "session_message" : "message"
+    let kind = modern ? "type IN ('assistant','compaction')" : "json_extract(j,'$.role')='assistant'"
+    // Paths and identifiers in this query are fixed schema constants.
+    func label(_ path: String) -> String {
+        "CASE WHEN json_type(j,'\(path)')='text' THEN nullif(trim(json_extract(j,'\(path)')),'') END"
+    }
+    let provider = label(modern ? "$.model.providerID" : "$.providerID")
+    let model = modern ? "coalesce(\(label("$.model.modelID")), \(label("$.model.id")))" : label("$.modelID")
+    let sql = """
+        WITH records AS (
+            SELECT time_created, \(modern ? "type," : "")
+                   CASE WHEN json_valid(data) THEN data ELSE '{}' END AS j
+            FROM \(table)
+        )
+        SELECT time_created, \(provider), \(model),
+               coalesce(json_extract(j,'$.tokens.input'),0),
+               coalesce(json_extract(j,'$.tokens.output'),0),
+               coalesce(json_extract(j,'$.tokens.reasoning'),0),
+               coalesce(json_extract(j,'$.tokens.cache.read'),0),
+               coalesce(json_extract(j,'$.tokens.cache.write'),0)
+        FROM records WHERE \(kind) AND json_type(j,'$.tokens')='object'
+        """
+    var result: [Sample] = []
+    try rows(db, sql) { row in
+        let timestamp = sqlite3_column_int64(row, 0)
+        guard timestamp > 0 else { return }
+        var amount: Int64 = 0
+        for index: Int32 in 3...7 {
+            guard sqlite3_column_type(row, index) == SQLITE_INTEGER else { return }
+            let count = sqlite3_column_int64(row, index)
+            guard count >= 0, count <= Int64.max - amount else { return }
+            amount += count
+        }
+        guard amount > 0 else { return }
+        let provider = columnText(row, 1)
+        let source: Source = provider == "volcengine" ? .volcano : .opencode
+        result.append(Sample(source: source, at: Date(timeIntervalSince1970: Double(timestamp) / 1000),
+                             tokens: amount, providerID: provider, modelID: columnText(row, 2)))
+    }
+    return result
 }
 
 func volcanoSamples(_ url: URL) throws -> [Sample] {
-    // OpenCode v2 stores the cost of compactions separately from assistant turns.
-    // Only request counters, never message text. Cache hits are disjoint from input.
-    let sql = """
-        SELECT time_created,
-            coalesce(json_extract(data,'$.tokens.input'),0)
-          + coalesce(json_extract(data,'$.tokens.output'),0)
-          + coalesce(json_extract(data,'$.tokens.reasoning'),0)
-          + coalesce(json_extract(data,'$.tokens.cache.read'),0)
-          + coalesce(json_extract(data,'$.tokens.cache.write'),0)
-        FROM session_message
-        WHERE type IN ('assistant','compaction')
-          AND json_extract(data,'$.model.providerID')='volcengine'
-          AND json_type(data,'$.tokens')='object'
-        """
-    var result: [Sample] = []
-    try query(url, sql) { row in
-        let amount = sqlite3_column_int64(row, 1)
-        if amount > 0 {
-            let seconds = Double(sqlite3_column_int64(row, 0)) / 1000
-            result.append(Sample(source: .volcano, at: Date(timeIntervalSince1970: seconds), tokens: amount))
-        }
-    }
-    return result
+    try opencodeSamples(url).filter { $0.source == .volcano }
 }
 
 private struct CodexEvent: Decodable {
@@ -163,11 +243,13 @@ private struct CodexEvent: Decodable {
                 }
             }
         }
-        let type: String
+        let type: String?
         let info: Info?
         let rate_limits: Limits?
+        let model_provider: UsageLabel?
+        let model: UsageLabel?
     }
-    let timestamp: String
+    let timestamp: String?
     let type: String
     let payload: Payload
 }
@@ -175,13 +257,24 @@ private struct CodexEvent: Decodable {
 private final class Rollout {
     let decoder = JSONDecoder()
     var previous: Int64?
+    var providerID: String?
+    var modelID: String?
     var quotas: [Quota] = []
     var samples: [Sample] = []
 
     func consume(_ line: Data) {
-        guard let event = try? decoder.decode(CodexEvent.self, from: line),
-              event.type == "event_msg", event.payload.type == "token_count",
-              let at = isoDate(event.timestamp) else { return }
+        guard let event = try? decoder.decode(CodexEvent.self, from: line) else { return }
+        if event.type == "session_meta" {
+            providerID = event.payload.model_provider?.value
+            modelID = event.payload.model?.value
+            return
+        }
+        if event.type == "turn_context" {
+            modelID = event.payload.model?.value ?? modelID
+            return
+        }
+        guard event.type == "event_msg", event.payload.type == "token_count",
+              let timestamp = event.timestamp, let at = isoDate(timestamp) else { return }
         if let limits = event.payload.rate_limits, (limits.limit_id ?? "codex") == "codex",
            at >= (quotas.first?.checked ?? .distantPast) {
             let snapshot = limits.snapshot(at: at)
@@ -189,15 +282,18 @@ private final class Rollout {
         }
         guard let info = event.payload.info else { return }
         let cumulative = info.total_token_usage?.total_tokens
-        if let total = cumulative, total == previous { return }
+        if let total = cumulative, total < 0 || total == previous { return }
         // A fork can inherit a large cumulative count on its first event.
         // An unchanged total is just a quota update.
         let prior = previous ?? 0
         previous = cumulative
-        guard (cumulative ?? 0) >= 0 else { return }
         let delta = (cumulative ?? 0) >= prior ? (cumulative ?? 0) - prior : (cumulative ?? 0)
         let tokens = info.last_token_usage?.total_tokens ?? delta
-        if tokens > 0 { samples.append(Sample(source: .codex, at: at, tokens: tokens)) }
+        if tokens > 0 {
+            samples.append(Sample(source: .codex, at: at, tokens: tokens,
+                                  providerID: event.payload.model_provider?.value ?? providerID,
+                                  modelID: event.payload.model?.value ?? modelID))
+        }
     }
 }
 
@@ -272,20 +368,92 @@ private func readAgy(_ url: URL) throws -> [Sample] {
         if let sample = try agyStep(data) {
             result.append(sample)
         } else if [3, 8].contains(sqlite3_column_int(row, 1)),
-                  let stamp = try WireFields(data, keep: [1]).bytes[1],
+                  let fields = try? WireFields(data, keep: [1, 24]), let stamp = fields.bytes[1],
                   let seconds = try WireFields(stamp).ints[1] {
             // Fallback for a response without counters. Only the stored payload's
             // byte length is requested, so unseen context cannot be recovered.
             let bytes = sqlite3_column_int64(row, 2)
             if bytes > 0 {
-                result.append(Sample(source: .agy, at: Date(timeIntervalSince1970: Double(seconds)), tokens: (bytes + 2) / 3))
+                result.append(Sample(source: .agy, at: Date(timeIntervalSince1970: Double(seconds)), tokens: (bytes + 2) / 3,
+                                     providerID: "antigravity", modelID: agyModel(fields), estimated: true))
             }
         }
     }
     return result
 }
 
-/// Used by one utility queue. Keep only counts and timestamps between refreshes.
+private struct ClaudeCandidate {
+    let id: String?
+    let sample: Sample
+}
+
+private struct ClaudeEvent: Decodable {
+    struct Message: Decodable {
+        struct Usage: Decodable {
+            let input_tokens: Int64?
+            let output_tokens: Int64?
+            let cache_creation_input_tokens: Int64?
+            let cache_read_input_tokens: Int64?
+        }
+        let id: String?
+        let model: UsageLabel?
+        let usage: Usage?
+    }
+    let type: String
+    let timestamp: String?
+    let message: Message?
+}
+
+private final class ClaudeCollector {
+    let decoder = JSONDecoder()
+    var candidates: [ClaudeCandidate] = []
+    private var indices: [String: Int] = [:]
+
+    func consume(_ line: Data) {
+        guard let event = try? decoder.decode(ClaudeEvent.self, from: line),
+              event.type == "assistant",
+              let timestamp = event.timestamp, let at = isoDate(timestamp),
+              let message = event.message, let usage = message.usage else { return }
+        let values = [usage.input_tokens ?? 0, usage.output_tokens ?? 0,
+                      usage.cache_creation_input_tokens ?? 0,
+                      usage.cache_read_input_tokens ?? 0]
+        var total: Int64 = 0
+        for value in values {
+            guard value >= 0 else { return }
+            let (sum, overflow) = total.addingReportingOverflow(value)
+            guard !overflow else { return }
+            total = sum
+        }
+        guard total > 0 else { return }
+        let sample = Sample(source: .claude, at: at, tokens: total,
+                            providerID: "anthropic", modelID: message.model?.value)
+        add(ClaudeCandidate(id: message.id.flatMap { $0.isEmpty ? nil : $0 }, sample: sample))
+    }
+
+    // Apply the same snapshot rule within one log and across cached files.
+    func add(_ entry: ClaudeCandidate) {
+        if let id = entry.id {
+            if let index = indices[id] {
+                if entry.sample.tokens > candidates[index].sample.tokens { candidates[index] = entry }
+                return
+            }
+            indices[id] = candidates.count
+        }
+        candidates.append(entry)
+    }
+}
+
+private func claudeCandidates(_ url: URL) throws -> [ClaudeCandidate] {
+    let collector = ClaudeCollector()
+    let ok = readTokenLines(url.path, 0, Unmanaged.passUnretained(collector).toOpaque()) { ctx, bytes, size in
+        guard let ctx, let bytes else { return }
+        Unmanaged<ClaudeCollector>.fromOpaque(ctx).takeUnretainedValue().consume(Data(bytes: bytes, count: size))
+    }
+    guard ok == 1 else { throw ReadFailure.log }
+    return collector.candidates
+}
+
+/// Cache only usage metadata and identifiers needed for deduplication.
 final class MeterReader: @unchecked Sendable {
     private let lock = NSLock()
     private struct Stamp: Equatable {
@@ -301,6 +469,7 @@ final class MeterReader: @unchecked Sendable {
         let stamp: [Stamp]
         let samples: [Sample]
         let quotas: [Quota]
+        let claude: [ClaudeCandidate]
     }
     private var cache: [URL: Cached] = [:]
     private let fm = FileManager.default
@@ -341,44 +510,66 @@ final class MeterReader: @unchecked Sendable {
         return Array(byID.values)
     }
 
+    private func claudeFiles() -> [URL] {
+        files(under: home.appendingPathComponent(".claude/projects")) {
+            $0.pathExtension == "jsonl"
+        }.sorted { $0.path < $1.path }
+    }
+
     func scan() -> Readout {
         lock.lock()
         defer { lock.unlock() }
         var readout = Readout()
         var fresh: [URL: Cached] = [:]
+        let claudeEntries = ClaudeCollector()
         func load(_ source: Source, _ name: String, _ paths: [URL]) {
+            if paths.isEmpty { return }
             var failed = 0
             for url in paths {
-                let stamp = [Stamp(url)] + (source == .codex ? [] : [Stamp(URL(fileURLWithPath: url.path + "-wal"))])
+                let stamp = [Stamp(url)] + (source == .codex || source == .claude ? [] :
+                    [Stamp(URL(fileURLWithPath: url.path + "-wal"))])
                 do {
                     let entry: Cached
                     if let old = cache[url], old.stamp == stamp { entry = old }
                     else {
                         let rows: ([Sample], [Quota])
+                        var claude: [ClaudeCandidate] = []
                         switch source {
                         case .codex: rows = try codexSamples(url)
                         case .agy: rows = (try readAgy(url), [])
-                        case .volcano: rows = (try volcanoSamples(url), [])
+                        case .volcano, .opencode: rows = (try opencodeSamples(url), [])
+                        case .claude:
+                            claude = try claudeCandidates(url)
+                            rows = ([], [])
                         }
-                        entry = Cached(stamp: stamp, samples: rows.0, quotas: rows.1)
+                        entry = Cached(stamp: stamp, samples: rows.0, quotas: rows.1, claude: claude)
                     }
                     fresh[url] = entry
-                    readout.samples.append(contentsOf: entry.samples)
-                    if let q = entry.quotas.first, q.checked > (readout.codex.first?.checked ?? .distantPast) {
-                        readout.codex = entry.quotas
+                    if source == .claude {
+                        entry.claude.forEach(claudeEntries.add)
+                    } else {
+                        readout.samples.append(contentsOf: entry.samples)
+                        if let q = entry.quotas.first, q.checked > (readout.codex.first?.checked ?? .distantPast) {
+                            readout.codex = entry.quotas
+                        }
                     }
                 } catch { failed += 1 }
             }
             if paths.count == failed {
                 readout.missing.insert(source)
-                readout.issues.append(name + " 数据不可用")
+                readout.failures[source] = name + " 数据不可用"
             } else if failed > 0 {
-                readout.issues.append(name + " 有 \(failed) 份记录暂时无法读取")
+                readout.failures[source] = name + " 有 \(failed) 份记录暂时无法读取"
             }
         }
         load(.codex, "GPT", rollouts())
         load(.agy, "AGY", agyConversations())
-        load(.volcano, "火山", [home.appendingPathComponent(".local/share/opencode/opencode.db")])
+        let root = home.appendingPathComponent(".local/share/opencode")
+        if fm.fileExists(atPath: root.path) {
+            load(.opencode, "OpenCode", [root.appendingPathComponent("opencode.db")])
+        }
+        load(.claude, "Claude", claudeFiles())
+        readout.samples.append(contentsOf: claudeEntries.candidates.lazy.map(\.sample))
         cache = fresh
         readout.updated = Date()
         return readout
