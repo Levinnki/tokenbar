@@ -54,11 +54,22 @@ TokenBar 读取当前 macOS 用户目录下的记录，不会把本机用量或�
 
 ## 使用
 
-菜单栏默认显示 `[=]` 和今天三项的合计。设置中可单独开关今日合计和 Codex 剩余额度。单击打开面板，点七日柱状图或日期箭头回看历史，悬停查看精确数值。右键可刷新、切换「仅本机模式」或退出。已安装 [Txray](https://github.com/lsjfy-open-com/Txray-macos) 时，还能从右键菜单打开其控制中心检查链路。TokenBar 不读取代理配置，也不更改系统代理。面板顶部的外观按钮可在跟随系统、白天、黑夜之间循环，设置中也可以直接选择。
+菜单栏默认显示 `[=]` 和今天三项的合计。设置中可单独开关今日合计和 Codex 剩余额度。单击打开面板，点七日柱状图或日期箭头回看历史，悬停查看精确数值。右键可刷新、切换「仅本机模式」或退出。点顶部「Txray ›」或右键菜单「Txray · 协议、配置与测试…」打开内置诊断页。面板顶部的外观按钮可在跟随系统、白天、黑夜之间循环，设置中也可以直接选择。
 
 在设置或右键菜单中开启「仅本机模式」后，自动更新、手动刷新和唤醒都只读取本机数据。面板使用静态标志，保留 AGY 额度与公告缓存，仍可查看历史、标记公告已读。切换前已发起的 AGY 命令可能仍会执行完毕。点击原帖链接会打开浏览器。关闭该模式会立即恢复在线查询。
 
 在线模式下展开面板后，OpenAI 和 Antigravity 的立体 ASCII 标志在同一位置轮流出现。标志沿竖轴缓慢单向旋转，字符轻微起伏，散成鸟群后再聚成下一枚。每 7.2 秒切换，目标 60 帧/秒。收起面板会停止绘制，开启「减弱动态效果」后标志保持静止。斜线 [/]、井号 [#] 和加号 [+] 分别代表 AGY、GPT 和火山，字符条越长表示剩余额度越多。设置中还能隐藏合计、更改火山单价和预算，或管理登录启动。
+
+## Txray 协议、配置与测试
+
+使用 [Txray](https://github.com/lsjfy-open-com/Txray-macos) 时，先在其控制中心准备好内核和工作配置。TokenBar 无需单独安装代理内核。没有使用 Txray 的用户可以直接跳过此页。
+
+- **协议与监听**。进入页面或手动刷新时读取 `~/Library/Application Support/Txray/config.json`。优先选择 Mixed 入站，其次为 HTTP、SOCKS。显示本机地址、入站和已保存的出站协议、传输与安全设置、路由规则和 DNS 服务数量。当前监听进程可能仍在使用旧配置，多进程共用端口时无法判断具体出口。
+- **查看配置**。默认仅显示摘要。点击「查看配置 → 显示完整配置」才在本地显示 JSON 原文。原文可能含密钥，请避免共享屏幕。原文不写入 TokenBar 偏好设置、诊断报告或公告请求。
+- **校验与修改**。「校验配置」调用 Txray 目录下的 `Core/xray run -test`。只导入可信的 Xray JSON。确认导入或改端口后，先用内核校验，再将旧文件分别备份到 `config.backup.json` 或 `config.port-backup.json`，同名备份会更新。修改端口还会检查本机端口占用。保存后需在 Txray 控制中心重启内核，并按需同步系统或应用代理。TokenBar 不更改系统代理。
+- **测试链路**。手动通过所选本机代理请求 `https://www.gstatic.com/generate_204`，Mixed 入站分别测试 HTTP 和 SOCKS5。只接受 HTTP 204，耗时包含代理连接和 HTTPS 请求。仅测试无需认证的本机回环地址，测试成功无法证明其他应用的流量走了同一路由。「仅本机模式」下需单独确认本次联网，AGY 和公告继续暂停。
+
+从未运行状态启动应用可追加 `--args --txray` 直接打开该页。使用 `--args --txray-test` 会同时执行配置校验和链路测试。仅本机模式下该参数只触发配置校验。
 
 ## Codex 常规重置提醒
 
@@ -104,6 +115,8 @@ TokenBar 读取当前 macOS 用户目录下的记录，不会把本机用量或�
 
 测试使用临时合成数据。`--report` 只打印汇总、已缓存的限额、重置预告和警告，Codex 的 `limits` 条目用 `windowMinutes` 区分窗口。显式追加 `--live-quota` 会通过 AGY 命令刷新查询，同时传入 `--local-only` 时跳过该查询。运行应用可用 `open .build/TokenBar.app`，同一时间仅保留一个实例。用已安装的可执行程序加 `--login-status` 检查 macOS 登录项，首次运行可加 `--enable-login` 注册。
 
-依赖为系统框架、SQLite 与 [Zstandard 1.5.7](https://github.com/facebook/zstd/tree/v1.5.7/build/single_file_libs) 的只解压源码。Vendor/zstd 中包含上游脚本生成的 zstddeclib.c、配套头文件和 BSD 许可证。
+配置保存和子进程管理复用 [Txray v3.2.0](Vendor/Txray/README.md) 的 Swift 源码，保留 [MIT 许可](Vendor/Txray/LICENSE)。应用不分发 Xray-core 或节点配置。
+
+其余依赖为系统框架、SQLite 与 [Zstandard 1.5.7](https://github.com/facebook/zstd/tree/v1.5.7/build/single_file_libs) 的只解压源码。Vendor/zstd 中包含上游脚本生成的 zstddeclib.c、配套头文件和 BSD 许可证。
 
 标志按 [OpenAI](https://openai.com/favicon.svg) 与 [Google Antigravity](https://antigravity.google/favicon.svg) 的轮廓转写为字符，仅用于标识数据来源。TokenBar 是本机独立工具。

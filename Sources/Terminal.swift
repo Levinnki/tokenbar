@@ -2,11 +2,11 @@ import SwiftUI
 import AppKit
 import ServiceManagement
 
-private func mono(_ points: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+func mono(_ points: CGFloat, _ weight: Font.Weight = .regular) -> Font {
     .system(size: points, weight: weight, design: .monospaced)
 }
 
-private struct Palette {
+struct Palette {
     var night: Bool
     var base: Color { night ? .black : .white }
     var ink: Color { night ? .white : .black }
@@ -67,6 +67,7 @@ struct DashboardView: View {
                 }
             case .inbox: inbox
             case .preferences: preferences
+            case .txray: TxrayPanel(model: model, p: p)
             }
         }
         .padding(.horizontal, 18).padding(.vertical, 14)
@@ -83,16 +84,26 @@ struct DashboardView: View {
                 Text("TOKENBAR").tracking(1.25).font(mono(15, .heavy))
             } else {
                 Key(symbol:"chevron.left", hint:"返回用量") { model.page = .usage }
-                Text(model.page == .preferences ? "设置" : "X 重置公告").font(mono(14, .bold))
+                Text(model.page == .txray ? "Txray · 协议、配置与测试" : (model.page == .preferences ? "设置" : "X 重置公告"))
+                    .font(mono(14, .bold))
             }
             Spacer()
             if history && model.page == .usage {
                 Button("今天") { model.selected = nil }.buttonStyle(.plain).foregroundStyle(p.ink)
             }
+            if model.page != .txray {
+                Button { model.openTxray() } label: {
+                    Text("Txray ›").font(mono(12, .bold)).padding(.horizontal, 9).frame(height: 23)
+                        .background(p.tint).overlay(Rectangle().stroke(p.line))
+                }.buttonStyle(.plain).help("查看 Txray 协议、配置与测试")
+            }
             Key(symbol: model.theme.icon, hint: "\(model.theme.rawValue) · 切换至\(model.theme.next.rawValue)") {
                 model.theme = model.theme.next
             }
-            if model.loading || model.inFlight {
+            if model.page == .txray {
+                Key(symbol: "arrow.clockwise", hint: "重新读取 Txray 配置和监听状态") { model.performTxray(.refresh) }
+                    .disabled(model.proxyBusy)
+            } else if model.loading || model.inFlight {
                 ProgressView().controlSize(.small).frame(width: 26, height: 25).accessibilityLabel("正在刷新")
             } else {
                 Key(symbol: "arrow.clockwise", hint: model.localOnly ? "刷新本机用量" : "刷新用量、额度和公告") { model.refresh(manual: true) }

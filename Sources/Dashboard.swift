@@ -158,7 +158,32 @@ struct DayPoint: Identifiable {
         selected = cal.isDateInToday(day) ? nil : day
     }
 
-    enum Page { case usage, inbox, preferences }
+    enum Page { case usage, inbox, preferences, txray }
+    let txray = TxrayService()
+    @Published private(set) var proxy = TxraySnapshot()
+    @Published private(set) var proxyBusy = false
+
+    func openTxray(test: Bool = false) {
+        page = .txray
+        performTxray(test ? (localOnly ? .validate : .checkAll) : .refresh)
+    }
+
+    func performTxray(_ action: TxrayAction, confirmedOnce: Bool = false) {
+        guard !proxyBusy else { return }
+        switch action {
+        case .test: guard !localOnly || confirmedOnce else { return }
+        case .checkAll: guard !localOnly else { return }
+        default: break
+        }
+        proxyBusy = true
+        DispatchQueue.global(qos: .userInitiated).async { [proxy, txray] in
+            let updated = proxy.applying(action, using: txray)
+            DispatchQueue.main.async {
+                self.proxy = updated
+                self.proxyBusy = false
+            }
+        }
+    }
     enum Theme: String, CaseIterable {
         case system = "跟随系统", day = "白天", night = "黑夜"
         var icon: String {
