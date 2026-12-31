@@ -63,6 +63,21 @@ struct DayPoint: Identifiable {
     }
     @Published var weekly: [Quota] = []
     @Published var inbox = Inbox()
+    @Published var lunaEnabled = UserDefaults.standard.bool(forKey: "lunaEnabled") {
+        didSet {
+            guard oldValue != lunaEnabled else { return }
+            UserDefaults.standard.set(lunaEnabled, forKey: "lunaEnabled")
+            stopLuna()
+            if lunaEnabled { restoreLuna() }
+            saveInbox()
+            if !localOnly && !fetching { fetchNews(Channel.allCases, manual: true) }
+        }
+    }
+    @Published private(set) var lunaReview = [PublicPost]()
+    @Published private(set) var analyzingLuna = false
+    @Published private(set) var lunaError: String?
+    private var archive = LunaArchive()
+    private var lunaTask: Task<Void, Never>?
     @Published var page: Page = .usage
     @Published var panelOpened: Date?
     @Published var theme = Theme.system {
@@ -100,6 +115,7 @@ struct DayPoint: Identifiable {
             UserDefaults.standard.set(localOnly, forKey: "localOnly")
             retry?.cancel()
             feedTask?.cancel()
+            stopLuna()
             fetching = false
             connection = ConnectionHealth()
             updateStatus?()
@@ -138,6 +154,7 @@ struct DayPoint: Identifiable {
             weekly = quotas
             lastCheck = checked
         }
+        if lunaEnabled { restoreLuna() }
     }
 
     private var todayStart: Date {
@@ -223,7 +240,34 @@ struct DayPoint: Identifiable {
         saveInbox()
     }
 
+    private func restoreLuna() {
+        if let data = UserDefaults.standard.data(forKey: "lunaArchive"),
+           let saved = try? JSONDecoder().decode(LunaArchive.self, from: data) {
+            archive = saved
+        }
+        archive.rememberRead(inbox)
+        refreshLunaInbox(inbox.items.map(\.post) + [inbox.recentAGY].compactMap { $0 })
+    }
+
+    private func refreshLunaInbox(_ posts: [PublicPost]) {
+        let now = Date()
+        archive.ingest(posts, now: now)
+        inbox = archive.inbox(now: now)
+        lunaReview = archive.review
+    }
+
+    private func stopLuna() {
+        lunaTask?.cancel()
+        lunaTask = nil
+        analyzingLuna = false
+        lunaError = nil
+    }
+
     private func saveInbox() {
+        if lunaEnabled {
+            archive.rememberRead(inbox)
+            UserDefaults.standard.set(try? JSONEncoder().encode(archive), forKey: "lunaArchive")
+        }
         UserDefaults.standard.set(try? JSONEncoder().encode(inbox), forKey: "noticeInbox")
         updateStatus?()
     }
@@ -306,12 +350,12 @@ struct DayPoint: Identifiable {
         let now = Date()
         if Pacific.day(now) != lastTrim {
             lastTrim = Pacific.day(now)
-            inbox.update([], now: now)
+            if lunaEnabled { refreshLunaInbox([]) } else { inbox.update([], now: now) }
             saveInbox()
         }
         guard !localOnly else { return }
         if !checking && (manual || now.timeIntervalSince(lastCheck) >= 900) { fetchQuota() }
-        if !fetching && (manual || now.timeIntervalSince(lastFetch) >= 299) { fetchNews(Channel.allCases) }
+        if !fetching && (manual || now.timeIntervalSince(lastFetch) >= 299) { fetchNews(Channel.allCases, manual: manual) }
     }
 
     private static let quotaKey = "AGY 额度"
@@ -340,7 +384,7 @@ struct DayPoint: Identifiable {
         }
     }
 
-    private func fetchNews(_ channels: [Channel]) {
+    private func fetchNews(_ channels: [Channel], manual: Bool = false) {
         fetching = true
         if channels.count == Channel.allCases.count { lastFetch = Date() }
         let backup = useBackup
@@ -356,9 +400,38 @@ struct DayPoint: Identifiable {
                 lastFeedSuccess = Date()
                 UserDefaults.standard.set(lastFeedSuccess, forKey: "feedDate")
             }
-            inbox.update(result.posts, now: Date())
-            if page == .inbox { openInbox() } else { saveInbox() }
+            processPosts(result.posts, manual: manual)
             finishRefresh()
+        }
+    }
+
+    func processPosts(_ posts: [PublicPost], manual: Bool) {
+        guard !localOnly else { return }
+        if lunaEnabled { refreshLunaInbox(posts) } else { inbox.update(posts, now: Date()) }
+        if page == .inbox { openInbox() } else { saveInbox() }
+
+        guard lunaEnabled, lunaTask == nil else { return }
+        let batch = archive.batch(now: Date(), manual: manual)
+        guard !batch.isEmpty else {
+            if lunaReview.isEmpty { lunaError = nil }
+            return
+        }
+        analyzingLuna = true
+        lunaError = nil
+        lunaTask = Task {
+            do {
+                let decisions = try await LunaClient.classify(batch)
+                guard !Task.isCancelled, lunaEnabled, !localOnly else { return }
+                archive.apply(decisions, for: batch)
+            } catch {
+                guard !Task.isCancelled, lunaEnabled, !localOnly else { return }
+                archive.failed(batch, now: Date())
+                lunaError = ((error as? LunaClient.Failure) ?? .unavailable).message
+            }
+            analyzingLuna = false
+            lunaTask = nil
+            refreshLunaInbox([])
+            if page == .inbox { openInbox() } else { saveInbox() }
         }
     }
 

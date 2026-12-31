@@ -11,10 +11,8 @@ private struct TypeGrid {
     }
     private var runs = Array(repeating: Run(), count: 3)
     private static let face = NSFont.monospacedSystemFont(ofSize: 5, weight: .heavy)
-    enum Style: Int {
-        case mark, day, slash, bar
-    }
-    private static let fonts = [5.4, 4.9, 5.4, 5.8].map { CTFontCreateCopyWithAttributes(face, $0, nil, nil) }
+    enum Style: Int { case mark, day }
+    private static let fonts = [5.4, 4.9].map { CTFontCreateCopyWithAttributes(face, $0, nil, nil) }
 
     init(capacity: Int = 0) {
         if capacity > 0 {
@@ -91,11 +89,14 @@ private enum GlyphAtlas {
         }
     }()
 
-    static func render(_ cg: CGContext, dark: Bool, dots:[MarkScene.Dot]) {
+    static func render(_ cg: CGContext, palette: Palette, dots:[MarkScene.Dot]) {
+        let background = palette.backgroundLevel
+        let contrast = abs(Int(background) - Int(palette.textLevel))
+        let dark = palette.night
         let pitch = cg.bytesPerRow, right = cg.width-width, bottom = cg.height-height
         // Draw into the context before accessing its buffer so Core Graphics
         // detaches any image still being displayed by the previous frame.
-        cg.setFillColor(gray:dark ? 0 : 1, alpha:1)
+        cg.setFillColor(gray: CGFloat(background) / 255, alpha: 1)
         cg.fill(CGRect(x:0,y:0,width:cg.width,height:cg.height))
         guard let data = cg.data else { return }
         let pixels = data.assumingMemoryBound(to:UInt8.self)
@@ -104,10 +105,11 @@ private enum GlyphAtlas {
             let y = Int((point.y*2).rounded()) - height/2
             guard x >= 0, y >= 0, x <= right, y <= bottom else { continue }
             let origin = pixels + y*pitch + x
+            let strength = (point.strength * contrast + 127) / 255
             for pixel in letters[Int(point.glyph)] {
                 let offset = pixel.y*pitch + pixel.x
-                let amount = UInt8((pixel.weight * point.strength) >> 8)
-                origin[offset] = dark ? max(origin[offset], amount) : min(origin[offset], 255-amount)
+                let amount = UInt8((pixel.weight * strength) >> 8)
+                origin[offset] = dark ? max(origin[offset], background + amount) : min(origin[offset], background - amount)
             }
         }
     }
@@ -116,7 +118,7 @@ private enum GlyphAtlas {
 // Invalidate only this small layer. A SwiftUI timer on the entire dashboard
 // causes extra layout passes even though no text values have changed.
 private final class FlightLayer: NSView {
-    var ink: Color = .black
+    var palette = Palette(night: false)
     var start = Date()
     private var timer: Timer?
     private let art = CALayer()
@@ -150,7 +152,7 @@ private final class FlightLayer: NSView {
     func drawFrame() {
         guard let cg = bitmap else { return }
         scene.draw(elapsed: Date().timeIntervalSince(start))
-        GlyphAtlas.render(cg, dark:ink == .white, dots:scene.dots)
+        GlyphAtlas.render(cg, palette: palette, dots: scene.dots)
         art.contents = cg.makeImage()
     }
     // Offscreen display and printing do not composite the presentation layer.
@@ -163,7 +165,7 @@ private final class FlightLayer: NSView {
 
 private struct LiveMark: NSViewRepresentable {
     let start: Date
-    let ink: Color
+    let palette: Palette
     func makeNSView(context: Context) -> FlightLayer {
         let view = FlightLayer()
         view.wantsLayer = true
@@ -172,21 +174,21 @@ private struct LiveMark: NSViewRepresentable {
     }
     func updateNSView(_ view: FlightLayer, context: Context) {
         view.start = start
-        view.ink = ink
+        view.palette = palette
         view.drawFrame()
     }
     static func dismantleNSView(_ view: FlightLayer, coordinator: ()) { view.stop() }
 }
 
 struct FlockView: View {
-    let ink: Color
+    let palette: Palette
     let opened: Date?
     let motion: Bool
 
     var body: some View {
         Group {
             if let opened, motion {
-                LiveMark(start:opened, ink:ink)
+                LiveMark(start: opened, palette: palette)
             } else {
                 Canvas { context, _ in
                     // Use a single fixed view of the same relief for Reduce Motion.
@@ -197,7 +199,8 @@ struct FlockView: View {
                         let shade = point.strength >= 210 ? 0 : (point.strength >= 145 ? 1 : 2)
                         grid.add(point.glyph, point.x, point.y, ink:shade)
                     }
-                    grid.paint(&context, style:.mark, colors:[ink, ink.opacity(0.68), ink.opacity(0.47)])
+                    let ink = palette.ink
+                    grid.paint(&context, style: .mark, colors:[ink, ink.opacity(0.68), ink.opacity(0.47)])
                 }
             }
         }
@@ -207,42 +210,30 @@ struct FlockView: View {
     }
 }
 
-struct CharacterMeter: View {
+/// Dense character columns are reserved for daily usage. Balances use solid bars.
+struct CharacterColumn: View {
     let value: Double
-    let columns: Int
-    var rows: Int = 2
-    var vertical = false
-    var source: Source?
     let ink: Color
     let accent: Color
+    private static let pattern = Array("MWM#".utf8)
 
     var body: some View {
         Canvas { context, size in
+            let columns = 14, rows = 12
             var grid = TypeGrid()
             let width = size.width / Double(columns)
             let height = size.height / Double(rows)
-            let levels = vertical ? rows : columns
-            let fill = min(1, max(0, value)) * Double(levels)
-            let pixels: [UInt8]
-            switch source {
-            case .agy: pixels = Array("///X".utf8)
-            case .codex: pixels = Array("##%#".utf8)
-            case .volcano: pixels = Array("++*+".utf8)
-            case nil: pixels = Array("MWM#".utf8)
-            }
+            let fill = min(1, max(0, value)) * Double(rows)
             for y in 0..<rows {
+                let coverage = fill - Double(rows - y - 1)
+                let shade = coverage <= 0 ? 1 : (coverage <= 1 ? 2 : 0)
                 for x in 0..<columns {
-                    let index = vertical ? rows - y - 1 : x
-                    let coverage = fill - Double(index)
-                    let point: UInt8 = coverage <= 0 ? 58 :
-                        (coverage < 0.33 ? 43 : (coverage < 0.67 ? 42 : pixels[(x+3*y) % pixels.count]))
-                    let highlight = coverage > 0 && coverage <= (vertical ? 1.0 : 2.0)
-                    grid.add(point, (Double(x)+0.5)*width, (Double(y)+0.5)*height,
-                             ink: coverage <= 0 ? 1 : (highlight ? 2 : 0))
+                    let glyph: UInt8 = coverage <= 0 ? 58 :
+                        (coverage < 0.33 ? 43 : (coverage < 0.67 ? 42 : Self.pattern[(x + 3*y) % Self.pattern.count]))
+                    grid.add(glyph, (Double(x)+0.5)*width, (Double(y)+0.5)*height, ink: shade)
                 }
             }
-            grid.paint(&context, style: vertical ? .day : (source == .agy ? .slash : .bar),
-                       colors: [ink, ink.opacity(0.32), accent])
+            grid.paint(&context, style: .day, colors: [ink, ink.opacity(0.32), accent])
         }.accessibilityHidden(true)
     }
 }

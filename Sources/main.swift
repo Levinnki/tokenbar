@@ -200,6 +200,9 @@ import UserNotifications
                 other.activate()
                 exit(0)
             }
+            if CommandLine.arguments.contains("--enable-luna") {
+                UserDefaults.standard.set(true, forKey: "lunaEnabled")
+            }
             let delegate = AppDelegate()
             app.delegate = delegate
             app.run()

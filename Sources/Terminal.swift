@@ -8,8 +8,16 @@ func mono(_ points: CGFloat, _ weight: Font.Weight = .regular) -> Font {
 
 struct Palette {
     var night: Bool
-    var base: Color { night ? .black : .white }
-    var ink: Color { night ? .white : .black }
+    // Share the same grayscale levels with the one-channel ASCII bitmap.
+    var backgroundLevel: UInt8 { night ? 25 : 249 }
+    var textLevel: UInt8 { night ? 232 : 28 }
+    private func gray(_ level: UInt8) -> Color {
+        Color(nsColor: NSColor(deviceWhite: CGFloat(level) / 255, alpha: 1))
+    }
+    var base: Color { gray(backgroundLevel) }
+    var ink: Color { gray(textLevel) }
+    var bar: Color { gray(night ? 207 : 48) }
+    var track: Color { gray(night ? 57 : 224) }
     var soft: Color { ink.opacity(0.68) }
     var line: Color { ink.opacity(0.25) }
     var tint: Color { ink.opacity(0.055) }
@@ -105,9 +113,9 @@ private struct UsageChart: View {
                     let active = day.id == selected
                     Button { model.selectDay(day.id) } label: {
                         VStack(spacing: 3) {
-                            CharacterMeter(value: min(1, Double(day.count) / maximum), columns: 14, rows: 12,
-                                           vertical: true, ink: active ? p.ink : p.soft,
-                                           accent: p.ink).frame(height: 60)
+                            CharacterColumn(value: Double(day.count) / maximum,
+                                            ink: active ? p.ink : p.soft, accent: p.ink)
+                                .frame(height: 60)
                             Text(day.label).font(mono(10, active ? .bold : .regular))
                                 .frame(width: day.label.count > 2 ? 38 : 26, height: 14)
                                 .foregroundStyle(active ? p.base : p.soft)
@@ -257,7 +265,7 @@ struct DashboardView: View {
                     resetCard.padding(.top, 9)
                 }.frame(width:162, alignment:.leading)
                 Spacer(minLength: 0)
-                FlockView(ink:p.ink, opened:model.panelOpened,
+                FlockView(palette: p, opened:model.panelOpened,
                           motion: !still)
             }
             UsageChart(chart: model.chart, model: model,
@@ -282,17 +290,21 @@ struct DashboardView: View {
                         Text(next.displayDay + " PT")
                         Spacer(minLength:0)
                         if unread > 0 { Text("\(unread) 条未读").fontWeight(.semibold) }
+                    } else if model.localOnly {
+                        Text("已暂停 · 查看缓存")
+                    } else if model.analyzingLuna {
+                        Text("Luna 正在分析…")
+                    } else if model.lunaEnabled && !model.lunaReview.isEmpty {
+                        Text("待核对 · \(model.lunaReview.count) 条")
                     } else {
-                        Text(model.localOnly ? "已暂停 · 查看缓存" :
-                             (model.fetching ? "检查公告中…" : (model.feedFailed ? "同步失败 · 查看缓存" : "暂无新的重置预告")))
+                        Text(model.fetching ? "检查公告中…" : (model.feedFailed ? "同步失败 · 查看缓存" : "暂无新的重置预告"))
                     }
                 }.font(mono(10.5)).opacity(unread > 0 ? 1 : 0.76)
             }
             .lineLimit(1).minimumScaleFactor(0.8)
-            .foregroundStyle(unread > 0 ? p.base : p.ink)
+            .foregroundStyle(p.ink)
             .padding(.horizontal,10).frame(maxWidth:.infinity).frame(height:58)
-            .background(unread > 0 ? p.ink : p.tint)
-            .overlay(Rectangle().stroke(p.line,lineWidth:1))
+            .background(p.track)
             .contentShape(Rectangle())
         }.buttonStyle(.plain).help("查看公告和 X 原帖")
     }
@@ -350,22 +362,35 @@ struct DashboardView: View {
                 }
             }
             if data.codex.isEmpty {
-                quotaRow(nil, "Codex · 暂无快照", at: now, source: .codex)
+                quotaRow(nil, "Codex · 暂无快照", at: now)
             }
             ForEach(data.codex, id: \.name) { item in
                 let old = item.current(at: now) && item.stale(at: now)
-                quotaRow(item, "Codex · " + item.windowTitle + (old ? " · 旧" : ""), at: now, source: .codex)
+                quotaRow(item, "Codex · " + item.windowTitle + (old ? " · 旧" : ""), at: now)
             }
         }
     }
 
-    private func quotaRow(_ q: Quota?, _ name: String, at now: Date, source: Source = .agy) -> some View {
+    private func balanceBar(_ value: Double) -> some View {
+        GeometryReader { area in
+            let width = area.size.width
+            let fraction = min(1, max(0, value))
+            // Keep a visible sliver for very small balances and nearly full budgets.
+            let fill = fraction == 0 || fraction == 1 ? width * fraction
+                : max(0, min(width - 1, max(1, (width * fraction).rounded())))
+            Rectangle().fill(p.bar).frame(width: fill)
+        }
+        .background(p.track)
+        .frame(height: 10)
+        .accessibilityHidden(true)
+    }
+
+    private func quotaRow(_ q: Quota?, _ name: String, at now: Date) -> some View {
         let active = q?.current(at: now) == true ? q : nil
         return HStack(spacing: 5) {
             Text(name).font(mono(11.2,.medium)).lineLimit(1).minimumScaleFactor(0.76)
                 .frame(width: 122, alignment: .leading).truncationMode(.middle)
-            CharacterMeter(value: active?.remaining ?? 0, columns: 26, source:source, ink:p.ink, accent:p.ink)
-                .frame(height: 13)
+            balanceBar(active?.remaining ?? 0)
             Text(active.map { Format.percent($0.remaining) } ?? "—").font(mono(12,.bold)).frame(width:37, alignment:.trailing)
             Text(active?.countdown(at: now) ?? "—").font(mono(11)).frame(width: 54, alignment: .trailing)
             Text(active?.reset.map { Format.date($0, "M/d HH:mm") } ?? (q != nil && active == nil ? "待更新" : "—"))
@@ -393,8 +418,7 @@ struct DashboardView: View {
                 Text("已用 " + Format.money(r.monthSpent)).foregroundStyle(p.soft).font(mono(11))
                 Text("余 " + Format.money(r.monthLeft)).fontWeight(.semibold)
             }.lineLimit(1).minimumScaleFactor(0.7)
-            CharacterMeter(value: r.monthBudget > 0 ? r.monthLeft / r.monthBudget : 0, columns: 108,
-                           source:.volcano, ink:p.ink, accent:p.ink).frame(height: 12)
+            balanceBar(r.monthBudget > 0 ? r.monthLeft / r.monthBudget : 0)
         }.help("自然月预算 \(Format.money(r.monthBudget))，约剩 \(r.monthTokensLeft.formatted()) tokens")
     }
 
@@ -420,12 +444,50 @@ struct DashboardView: View {
             .help(data.issues.joined(separator: "，"))
     }
 
+    private var lunaOptions: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            option("GPT-6-Luna 识别重置公告", $model.lunaEnabled)
+            Group {
+                if model.lunaEnabled && model.localOnly {
+                    Text("仅本机模式 · Luna 已暂停")
+                } else if model.analyzingLuna {
+                    Text("正在分析新帖子…")
+                } else if let error = model.lunaError {
+                    Text(error + "。已保留原帖，可手动刷新。")
+                } else {
+                    Text(model.lunaEnabled ? "仅明确、面向全体的额外重置才提醒。不确定的帖子留待核对。" :
+                        "当前使用本地规则。开启后通过 Codex 分析候选公开帖子，消耗 Codex 额度。")
+                }
+            }.font(mono(11)).foregroundStyle(p.soft).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var reviewPosts: some View {
+        Group {
+            if model.lunaEnabled && !model.lunaReview.isEmpty {
+                section("待核对 · 不提醒", "\(model.lunaReview.count) 条", mark: "[?]")
+                ForEach(model.lunaReview, id: \.id) { post in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("@\(post.channel.handle) · " + Format.date(post.published,"M/d HH:mm"))
+                            Spacer()
+                            Link("X 原帖 ↗", destination: post.link)
+                        }.font(mono(11))
+                        Text(verbatim: String(post.text.prefix(360)) + (post.text.count > 360 ? "…" : ""))
+                            .font(mono(12)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(p.tint)
+                }
+            }
+        }
+    }
+
     private var inbox: some View {
         VStack(alignment: .leading, spacing: 14) {
             section("额外重置", "美国太平洋时间 · PT", mark:">>")
+            lunaOptions
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    if model.inbox.items.isEmpty {
+                    if model.inbox.items.isEmpty && (!model.lunaEnabled || model.lunaReview.isEmpty) {
                         VStack(spacing: 14) {
                             Text("[ NO SIGNALS ]").font(mono(15,.bold)).tracking(1)
                             Text("暂无明确日期的额外重置公告")
@@ -452,6 +514,7 @@ struct DashboardView: View {
                         }.padding(13).frame(maxWidth:.infinity, alignment:.leading)
                             .background(p.tint, in: Rectangle())
                     }
+                    reviewPosts
                     if let recent = model.inbox.recentAGY {
                         VStack(alignment: .leading, spacing: 9) {
                             HStack {
