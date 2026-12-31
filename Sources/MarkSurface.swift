@@ -108,8 +108,7 @@ final class MarkScene {
     }
     static let width = 244.0, height = 180.0
     static let zoom = 1.32
-    // Stretch the flight and regrouping from 3.15 to 3.78 seconds.
-    static let interval = Flock.interval * 1.2
+    static let interval = Flock.Cycle.interval
     private static let stride = Int(width/2.5)+1
     private static let bins = stride * Int(height/4)
     private var z = [Double](repeating: -.infinity, count:bins)
@@ -138,15 +137,14 @@ final class MarkScene {
     }
 
     func draw(elapsed:Double) {
-        let loop = max(0, elapsed).truncatingRemainder(dividingBy:Self.interval*2)
-        let t = loop * (Flock.interval/Self.interval)
-        let frame = Flock.Frame(elapsed:t, still:false)
+        let frame = Flock.Frame(elapsed: elapsed, still: false)
         let pose = frame.pose, agy = frame.isAGY, relief = frame.relief
         dots.removeAll(keepingCapacity:true)
         z.withUnsafeMutableBufferPointer { $0.update(repeating: -.infinity) }
         let model = agy ? MarkSurface.arch : MarkSurface.blossom
         let center = Vec(0,0,model.depth*0.5)
-        let phaseTime = t * Double.pi / Flock.interval
+        // Five particle orbits and ten ripples per mark keep their old tempo.
+        let phaseTime = frame.time * (10 * Double.pi / Self.interval)
         let scale = 0.98
         // Tilted surfaces catch a fixed upper-left light. Distant walls use
         // lighter ink, with a fine rim along the rear edge.
@@ -161,7 +159,7 @@ final class MarkScene {
                 stamp(q, glyph, level*relief, occlude:true)
             }
             for m in model.motes {
-                let phase = phaseTime*3 + m.phase
+                let phase = phaseTime + m.phase
                 let distance = 6 + 10*(1+sin(phase))
                 let p = m.position + m.normal*distance + Vec(2*cos(phase),4*sin(phase*2),8*cos(phase))
                 let q = pose.project(p)
@@ -169,6 +167,11 @@ final class MarkScene {
                 stamp(q, m.glyph, relief*fade*(0.57+0.23*cos(phase)), occlude:true)
             }
         }
+        // Mirror the relief across the middle of the extrusion for the rear
+        // face. At grazing angles let the side walls carry the silhouette.
+        let facing = pose.rotate(Vec(0,0,1)).z
+        let rear = facing < 0
+        let faceVisibility = min(1, abs(facing) * 10)
         for (i, bird) in Flock.birds.enumerated() {
             let vertex = model.face[i]
             var raw = Vec.zero, glyph = vertex.glyph, light = 1.0
@@ -184,16 +187,22 @@ final class MarkScene {
             }
             // Sub-cell ripples follow a continuous wave, with a stable seed
             // per character to avoid flicker and keep the outline readable.
-            let phi = phaseTime*6+vertex.position.x*0.07+vertex.position.y*0.11+vertex.phase*1.4
+            let phi = phaseTime*2+vertex.position.x*0.07+vertex.position.y*0.11+vertex.phase*1.4
             let wave = Vec(0.28*cos(phi),0.38*sin(phi),0.31*sin(phi))
-            let q = pose.project((vertex.position + center + wave)*scale)
-            let n = pose.rotate(vertex.normal)
+            var position = vertex.position + center + wave
+            var normal = vertex.normal
+            if rear {
+                position.z = -position.z
+                normal.z = -normal.z
+            }
+            let q = pose.project(position*scale)
+            let n = pose.rotate(normal)
             let diffuse = max(0, -0.5*n.x-0.58*n.y+0.64*n.z)
             let level = min(1,0.73+0.38*diffuse+q.z*0.0012)
             if relief > 0.5 {
                 glyph = vertex.glyph
             }
-            stamp(raw+(q-raw)*relief, glyph, light+(level-light)*relief, occlude:relief > 0.9)
+            stamp(raw+(q-raw)*relief, glyph, light+(level*faceVisibility-light)*relief, occlude:relief > 0.9)
         }
     }
 }

@@ -8,27 +8,22 @@ import CoreGraphics
             return Flock.Bird(openAI:cell, agy:cell, secondary:false,
                               along:0, spread:0, phase:0, lane:0)
         }
-        var yaw = [Double]()
-        var pitch = [Double]()
-        for tick in 0...171 {
-            let frame = Flock.Frame(elapsed:start + Double(tick)/60, still:false)
-            func offset(_ x: Double, _ y: Double) -> SIMD2<Double> {
-                let p = frame.sample(probe(x,y))!.position
-                return SIMD2(p.x-Flock.width/2, p.y-Flock.height/2)
+        // Exercise the actual projected cells, including the edge-on views
+        // where the old left/right perspective ratio divides by zero.
+        for tick in 0...1200 {
+            let time = Double(tick) / 60
+            let frame = Flock.Frame(elapsed: start + time, still: false)
+            let yaw = time * .pi / 10
+            for x in [-50.0, 50.0] {
+                let p = frame.sample(probe(x, 0))!.position
+                let expected = x * cos(yaw) * 300 / (300 + x * sin(yaw))
+                precondition(abs(p.x - Flock.width / 2 - expected) < 1e-8)
+                precondition(abs(p.y - Flock.height / 2) < 1e-8)
+                let vertical = frame.sample(probe(0, x))!.position
+                precondition(abs(vertical.y - Flock.height / 2 - x) < 1e-8)
+                precondition(abs(vertical.x - Flock.width / 2) < 1e-8)
             }
-            let left = offset(-50,0), right = offset(50,0)
-            let top = offset(0,-50), bottom = offset(0,50)
-            precondition(abs(left.y) < 1e-8 && abs(right.y) < 1e-8,
-                         "The central X axis must stay horizontal at \(start + Double(tick)/60)")
-            // Opposite radii have different perspective scales. Normalizing
-            // their difference cancels the common foreshortening factor.
-            yaw.append(6 * (right.x + left.x) / (right.x - left.x))
-            pitch.append(6 * (bottom.y + top.y) / (bottom.y - top.y))
         }
-        precondition(yaw.max()! > 0.5 && yaw.min()! < -0.5, "The mark must rotate through front view")
-        precondition(pitch.allSatisfy { abs($0) < 1e-9 }, "The logo must stay upright")
-        precondition(zip(yaw,yaw.dropFirst()).allSatisfy { a, b in b < a && a-b < 0.008 },
-                     "Yaw must advance slowly in one direction without pausing")
     }
 
     static func checkProjection() {
@@ -44,20 +39,21 @@ import CoreGraphics
             let near = front.project(SIMD3(1,-2,z))
             precondition(near.x.isFinite && near.y.isFinite && near.x > 0 && near.y < 0 && near.z == z)
         }
-        for start in [0.0, 6.0] {
+        for start in [0.0, Flock.Cycle.interval] {
+            let agy = start > 0
             var previous = 1.0
-            for tick in 0..<360 {
+            for tick in 0..<Int(ceil(Flock.Cycle.interval * 60)) {
                 let t = Double(tick)/60
                 let frame = Flock.Frame(elapsed:start+t, still:false)
-                precondition(frame.isAGY == ((start == 6) != (t >= 4.425)))
+                precondition(frame.isAGY == (agy != (t >= 21.89)))
                 let level = frame.relief
                 precondition((0...1).contains(level) && abs(level-previous) < 0.2)
-                if t <= 2.85 { precondition(level == 1) }
-                if tick == 265 || tick == 266 { precondition(level == 0) }
-                if t < 4.425 { precondition(level <= previous) }
+                if t <= 20 { precondition(level == 1) }
+                if (21.88...21.92).contains(t) { precondition(level == 0) }
+                if t < 21.89 { precondition(level <= previous) }
                 else { precondition(level >= previous) }
                 previous = level
-                if t <= 2.85 {
+                if t <= 20 {
                     for bird in Flock.birds {
                         if frame.isAGY && bird.secondary { continue }
                         let cell = frame.isAGY ? bird.agy : bird.openAI
@@ -69,10 +65,10 @@ import CoreGraphics
                 }
             }
             precondition(previous > 0.95)
-            let air = Flock.Frame(elapsed:start+4.425, still:false)
+            let air = Flock.Frame(elapsed:start+21.89, still:false)
             precondition(air.relief == 0)
-            let still = Flock.Frame(elapsed:start+5, still:true)
-            precondition(still.isAGY == (start == 6) && still.relief == 0 && still.pose.rotate(v) == v)
+            let still = Flock.Frame(elapsed:start+22, still:true)
+            precondition(still.isAGY == agy && still.relief == 0 && still.pose.rotate(v) == v)
             for bird in Flock.birds {
                 let point = still.sample(bird)
                 if still.isAGY && bird.secondary {
@@ -83,13 +79,35 @@ import CoreGraphics
                     precondition(point?.position == CGPoint(x:Flock.width/2+cell.x,y:Flock.height/2+cell.y))
                 }
             }
-            let before = Flock.Frame(elapsed:start+6-1e-6, still:false)
-            let after = Flock.Frame(elapsed:start+6, still:false)
+            let before = Flock.Frame(elapsed:start+Flock.Cycle.interval-1e-6, still:false)
+            let after = Flock.Frame(elapsed:start+Flock.Cycle.interval, still:false)
             precondition(before.isAGY == after.isAGY)
             for axis in [SIMD3<Double>(1,0,0), SIMD3<Double>(0,1,0)] {
                 let delta = before.pose.rotate(axis) - after.pose.rotate(axis)
                 precondition(abs(delta.x)+abs(delta.y)+abs(delta.z) < 1e-4)
             }
+        }
+    }
+
+    static func checkRepeatedTurns() {
+        let step = Flock.Cycle.interval
+        // Absolute segment boundaries are sensitive to floating-point
+        // rounding after multiple laps of the two-logo sequence.
+        for count in [1, 2, 11, 13, 43, 86, 101, 1000, 10000] {
+            let start = Double(count) * step
+            let takeoff = start + Flock.Cycle.turnDuration
+            let agy = !count.isMultiple(of: 2)
+            let previous = Flock.Cycle(elapsed: start.nextDown)
+            precondition(previous.agy != agy && previous.flight > 0.9999 && previous.flight < 1)
+            for t in [start, start.nextUp, takeoff.nextDown, takeoff] {
+                let cycle = Flock.Cycle(elapsed: t)
+                let frame = Flock.Frame(elapsed: t, still: false)
+                precondition(cycle.agy == agy && cycle.flight == 0)
+                precondition(frame.isAGY == agy && frame.relief == 1)
+            }
+            precondition(Flock.Cycle(elapsed: start).pose.yaw == 0)
+            precondition(Flock.Cycle(elapsed: takeoff).pose.yaw == 2 * .pi)
+            precondition(Flock.Cycle(elapsed: takeoff.nextUp).flight > 0)
         }
     }
 
@@ -102,25 +120,26 @@ import CoreGraphics
             points(seconds, still:still).map { "\($0.glyph) \($0.position.x) \($0.position.y)" }
         }
 
+        let interval = Flock.Cycle.interval
         let first = points(0)
-        let second = points(Flock.interval)
+        let second = points(interval)
         precondition(first.count >= 600 && second.count >= 500 && first.count != second.count)
-        precondition(signature(0) == signature(Flock.interval*2))
+        precondition(signature(0) == signature(interval*2))
         precondition(signature(0) != signature(1))
-        precondition(signature(6) != signature(7))
+        precondition(signature(interval) != signature(interval+1))
         precondition(signature(0,still:true) == signature(4,still:true))
-        precondition(signature(6,still:true) == signature(10,still:true))
+        precondition(signature(interval,still:true) == signature(interval+22,still:true))
         for mark in [first, second] {
             let middle = mark.map(\.position.x).reduce(0,+) / Double(mark.count)
             precondition(abs(middle-Flock.width/2) < 2)
             precondition(mark.allSatisfy { abs($0.position.x-Flock.width/2) < 70 })
         }
         let wings = Set("^vwm".utf8)
-        for time in [4.425,10.425] {
+        for time in [21.89, interval + 21.89] {
             let air = points(time)
             precondition(air.count == Flock.birds.count && air.allSatisfy { wings.contains($0.glyph) })
         }
-        for tick in 0..<720 {
+        for tick in 0..<Int(ceil(2 * interval * 60)) {
             for item in points(Double(tick)/60) {
                 precondition((33...126).contains(item.glyph))
                 precondition((1...Flock.width-1).contains(item.position.x))
@@ -128,7 +147,8 @@ import CoreGraphics
             }
         }
         checkMotion(start:0)
-        checkMotion(start:6)
+        checkMotion(start:interval)
         checkProjection()
+        checkRepeatedTurns()
     }
 }

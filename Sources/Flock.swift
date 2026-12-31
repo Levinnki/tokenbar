@@ -64,8 +64,8 @@ enum Flock {
 
     static let stepX = 2.26, stepY = 4.2
     static let width = 212.0
-    static let height = 132.0
-    static let interval = 6.0
+    // The nearer leg of the arch projects to ±65 at the two side views.
+    static let height = 136.0
     enum Ink: Int { case solid, shadow, spark }
     struct Cell {
         let x: Double
@@ -148,15 +148,45 @@ enum Flock {
         }
     }
 
-    private static let poseSwitch = 4.425
-    private static let fadeOutEnd = 4.4
-    private static let returnStart = 5.4
+    /// One full turn about the vertical axis, followed by the flight to the
+    /// next mark. Two segments alternate between OpenAI and AGY.
+    struct Cycle {
+        static let turnDuration: Double = 20.0
+        static let flightDuration: Double = 3.78
+        static let interval: Double = turnDuration + flightDuration
 
-    // The model only turns around the vertical axis. Restart the angle
-    // during flight, while neither face is visible, and pass through
-    // front view halfway through each mark's fully assembled phase.
-    private static func animatedPose(at time: Double) -> Pose {
-        Pose(pitch: 0, yaw: (time - 1.425) * 0.38)
+        let agy: Bool
+        let time: Double  // Seconds since this logo finished assembling.
+        let pose: Pose
+        let flight: Double
+
+        init(elapsed: Double) {
+            let seconds = elapsed.isFinite && elapsed > 0 ? elapsed : 0
+            // Align the raw clock to absolute segment boundaries so repeated
+            // periods cannot drift across a turn or flight boundary.
+            var segment = (seconds / Cycle.interval).rounded(.down)
+            var start = segment * Cycle.interval
+            if start > seconds {
+                segment -= 1
+                start = segment * Cycle.interval
+            } else {
+                let next = (segment + 1) * Cycle.interval
+                if next <= seconds {
+                    segment += 1
+                    start = next
+                }
+            }
+            agy = segment.truncatingRemainder(dividingBy: 2) != 0
+            time = max(0, seconds - start)
+            let turnEnd = start + Cycle.turnDuration
+            let turn = seconds >= turnEnd ? 1 : min(time / Cycle.turnDuration, 1)
+            pose = Pose(pitch: 0, yaw: 2 * Double.pi * turn)
+            if seconds <= turnEnd {
+                flight = 0
+            } else {
+                flight = min((seconds - turnEnd) / Cycle.flightDuration, Double(1).nextDown)
+            }
+        }
     }
 
     private static func smoothstep(_ x: Double) -> Double {
@@ -171,44 +201,38 @@ enum Flock {
         let isAGY: Bool
         let pose: Pose
         let relief: Double
-        private let local: Double
+        let time: Double
+        private let airborne: Double
         private let still: Bool
+        // A stagger of up to 0.72s leaves 3.06s of flight for each bird.
+        private static let stagger = 0.24
+        private static let travel = Cycle.flightDuration - 3 * stagger
+        // Match the original turn and wing rates of the slowed flight.
+        private static let turnRate = 3.4 / 1.2
+        private static let wingRate = 7.0 / 1.2
+        // Fade out the solid model just before the flock swaps destinations.
+        private static let fadeEnd = Cycle.flightDuration / 2 - 0.03
+
         init(elapsed: Double, still: Bool) {
-            let loop = max(0, elapsed).truncatingRemainder(dividingBy: interval*2)
-            let mark = loop >= interval
-            let time = loop.truncatingRemainder(dividingBy: interval)
-            let flag: Bool
-            let poseValue: Pose
-            let reliefValue: Double
-            if still {
-                flag = mark
-                poseValue = Pose(pitch: 0, yaw: 0)
-                reliefValue = 0
-            } else {
-                let switched = time >= Flock.poseSwitch
-                let current = switched ? !mark : mark
-                flag = current
-                poseValue = Flock.animatedPose(at: switched ? time - interval : time)
-                if time <= 2.85 {
-                    reliefValue = 1
-                } else if time < Flock.fadeOutEnd {
-                    reliefValue = 1 - Flock.smoothstep((time - 2.85) / (Flock.fadeOutEnd - 2.85))
-                } else if time < Flock.returnStart {
-                    reliefValue = 0
-                } else {
-                    reliefValue = Flock.smoothstep((time - Flock.returnStart) / (interval - Flock.returnStart))
-                }
-            }
-            agy = mark
-            local = time
+            let cycle = Cycle(elapsed: elapsed)
             self.still = still
-            isAGY = flag
-            pose = poseValue
-            relief = reliefValue
+            agy = cycle.agy
+            time = cycle.time
+            airborne = still ? 0 : cycle.flight * Cycle.flightDuration
+            pose = still ? Pose(pitch: 0, yaw: 0) : cycle.pose
+            isAGY = !still && cycle.flight >= 0.5 ? !agy : agy
+            if still {
+                relief = 0
+            } else if airborne < Self.fadeEnd {
+                relief = 1 - Flock.smoothstep(airborne / Self.fadeEnd)
+            } else {
+                relief = Flock.smoothstep((airborne - Self.travel) / (Cycle.flightDuration - Self.travel))
+            }
         }
 
         func sample(_ bird: Bird) -> Point? {
-            let progress = still ? 0 : (local - 2.85 - (bird.along+1)*0.2 - bird.phase*0.2) / 2.55
+            let delay = (bird.along + 1 + bird.phase) * Self.stagger
+            let progress = (airborne - delay) / Self.travel
             let arrive = progress >= 0.5
             let useAGY = arrive ? !agy : agy
             let cell = useAGY ? bird.agy : bird.openAI
@@ -225,14 +249,14 @@ enum Flock {
             var ink: Ink = bird.phase < 0.2 ? .shadow : .solid
             if mix > 0 {
                 let k = mix * mix * (3-2*mix)
-                let turn = (local-4.4)*3.4
+                let turn = (airborne - Self.fadeEnd) * Self.turnRate
                 let wave = bird.along*3.6 + turn + bird.lane*0.21
                 let cx = 88*bird.along + 9*cos(wave) + bird.spread*10
                 let cy = 25*sin(wave) + 11*cos(2.1*wave - turn) + bird.lane*5 + bird.spread*25
                 x += k * ((agy ? -cx : cx) - x)
                 y += k * (cy - y)
                 if k > 0.15 {
-                    glyph = wings[Int((local*7 + bird.phase*8)) % wings.count]
+                    glyph = wings[Int(airborne * Self.wingRate + bird.phase*8) % wings.count]
                     if bird.phase < 0.19 { ink = .spark }
                 }
             }
