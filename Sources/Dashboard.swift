@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import ServiceManagement
+import UserNotifications
 
 extension Source {
     var title: String {
@@ -68,6 +69,7 @@ struct DayPoint: Identifiable {
     private var lastFetch = Date.distantPast
     private var useBackup = false
     private var retry: Task<Void, Never>?
+    private var feedTask: Task<Void, Never>?
     private var lastTrim = ""
     @Published var loading = false
     @Published var checking = false
@@ -76,9 +78,28 @@ struct DayPoint: Identifiable {
     @Published var perYi = ""
     @Published var service = SMAppService.mainApp.status
     @Published var warning = ""
+    @Published private(set) var reminderMinimum = UserDefaults.standard.object(forKey: "codexReminderMinimum") as? Int ?? -1
+    @Published private(set) var reminderMessage = ""
+    private var sendingReminder = false
     @Published var showTotal: Bool {
         didSet { UserDefaults.standard.set(showTotal, forKey: "showTotal"); updateStatus?() }
     }
+    @Published var showCodex = UserDefaults.standard.bool(forKey: "showCodex") {
+        didSet { UserDefaults.standard.set(showCodex, forKey: "showCodex"); updateStatus?() }
+    }
+    @Published var localOnly: Bool {
+        didSet {
+            guard localOnly != oldValue else { return }
+            UserDefaults.standard.set(localOnly, forKey: "localOnly")
+            retry?.cancel()
+            feedTask?.cancel()
+            fetching = false
+            connection = ConnectionHealth()
+            updateStatus?()
+            if !localOnly { refresh(manual: true) }
+        }
+    }
+    @Published private(set) var agyInstalled = FileManager.default.isExecutableFile(atPath: agyExecutable.path)
     @Published var budget: Double
     @Published var price: Double
     var updateStatus: (() -> Void)?
@@ -97,6 +118,7 @@ struct DayPoint: Identifiable {
             inbox = saved
         }
         showTotal = (defaults.object(forKey: "showTotal") as? Bool) ?? true
+        localOnly = defaults.bool(forKey: "localOnly")
         budget = defaults.double(forKey: "budget") > 0 ? defaults.double(forKey: "budget") : 3000
         price = defaults.double(forKey: "price") > 0 ? defaults.double(forKey: "price") : 15
         if let data = defaults.data(forKey: "agyWeekly"),
@@ -136,7 +158,32 @@ struct DayPoint: Identifiable {
         selected = cal.isDateInToday(day) ? nil : day
     }
 
-    enum Page { case usage, inbox, preferences }
+    enum Page { case usage, inbox, preferences, txray }
+    let txray = TxrayService()
+    @Published private(set) var proxy = TxraySnapshot()
+    @Published private(set) var proxyBusy = false
+
+    func openTxray(test: Bool = false) {
+        page = .txray
+        performTxray(test ? (localOnly ? .validate : .checkAll) : .refresh)
+    }
+
+    func performTxray(_ action: TxrayAction, confirmedOnce: Bool = false) {
+        guard !proxyBusy else { return }
+        switch action {
+        case .test: guard !localOnly || confirmedOnce else { return }
+        case .checkAll: guard !localOnly else { return }
+        default: break
+        }
+        proxyBusy = true
+        DispatchQueue.global(qos: .userInitiated).async { [proxy, txray] in
+            let updated = proxy.applying(action, using: txray)
+            DispatchQueue.main.async {
+                self.proxy = updated
+                self.proxyBusy = false
+            }
+        }
+    }
     enum Theme: String, CaseIterable {
         case system = "跟随系统", day = "白天", night = "黑夜"
         var icon: String {
@@ -145,15 +192,15 @@ struct DayPoint: Identifiable {
         var next: Theme { switch self { case .system: return .day; case .day: return .night; case .night: return .system } }
     }
 
-    var offline: Bool { !connection.blocked.isEmpty }
+    var feedFailed: Bool { Channel.allCases.contains { connection.attempts[$0.name] != nil } }
+    var usingCachedAGY: Bool { localOnly || !agyInstalled || connection.attempts[Self.quotaKey] != nil }
+    var failedSources: String { connection.blocked.joined(separator: "、") }
     var inFlight: Bool { checking || fetching }
 
     func openInbox() {
         page = .inbox
-        if !offline {
-            for item in inbox.items { inbox.markRead(item.id) }
-            saveInbox()
-        }
+        for item in inbox.items { inbox.markRead(item.id) }
+        saveInbox()
     }
 
     private func saveInbox() {
@@ -170,6 +217,59 @@ struct DayPoint: Identifiable {
         service = SMAppService.mainApp.status
     }
 
+    func setReminderMinimum(_ value: Int) {
+        reminderMinimum = value
+        reminderMessage = ""
+        UserDefaults.standard.set(value, forKey: "codexReminderMinimum")
+        guard value >= 0 else { return }
+        Task {
+            let granted = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            guard reminderMinimum == value else { return }
+            guard granted == true else {
+                setReminderMinimum(-1)
+                reminderMessage = "未获通知权限，请在系统设置中允许 TokenBar 通知。"
+                return
+            }
+            checkReminders()
+        }
+    }
+
+    private func checkReminders() {
+        guard reminderMinimum >= 0, !sendingReminder, let quotas = readout?.codex else { return }
+        let now = Date()
+        let minimum = reminderMinimum
+        let defaults = UserDefaults.standard
+        var sent = defaults.dictionary(forKey: "codexRemindersSent") as? [String: Date] ?? [:]
+        let due = CodexReminder.due(in: quotas, minimum: minimum, now: now, sent: sent)
+        guard !due.isEmpty else { return }
+        sendingReminder = true
+        Task {
+            defer { sendingReminder = false }
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            guard reminderMinimum == minimum else { return }
+            guard settings.authorizationStatus == .authorized else {
+                reminderMessage = "请在系统设置中允许 TokenBar 通知。"
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = quotas.contains { $0.stale(at: now) } ? "Codex 即将重置 · 旧快照，请核对" : "Codex 即将重置"
+            content.body = due.map {
+                "\($0.quota.windowTitle)额度余 \(Format.percent($0.quota.remaining)) · \(Format.date($0.reset, "M/d HH:mm")) 重置"
+            }.joined(separator: "\n")
+            content.sound = .default
+            let identifier = "codex-" + due.map { $0.key + "-" + String($0.reset.timeIntervalSince1970) }.joined(separator: "-")
+            do {
+                try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+                for reminder in due { sent[reminder.key] = reminder.reset }
+                defaults.set(sent, forKey: "codexRemindersSent")
+                reminderMessage = ""
+            } catch {
+                reminderMessage = "通知发送失败，将在下次刷新时重试。"
+            }
+        }
+    }
+
     func refresh(manual: Bool = false) {
         if !loading {
             loading = true
@@ -179,6 +279,7 @@ struct DayPoint: Identifiable {
                     self.readout = result
                     self.loading = false
                     self.updateStatus?()
+                    self.checkReminders()
                 }
             }
         }
@@ -188,6 +289,7 @@ struct DayPoint: Identifiable {
             inbox.update([], now: now)
             saveInbox()
         }
+        guard !localOnly else { return }
         if !checking && (manual || now.timeIntervalSince(lastCheck) >= 900) { fetchQuota() }
         if !fetching && (manual || now.timeIntervalSince(lastFetch) >= 299) { fetchNews(Channel.allCases) }
     }
@@ -195,12 +297,19 @@ struct DayPoint: Identifiable {
     private static let quotaKey = "AGY 额度"
 
     private func fetchQuota() {
-        checking = true
         lastCheck = Date()
+        agyInstalled = FileManager.default.isExecutableFile(atPath: agyExecutable.path)
+        guard agyInstalled else {
+            connection.record(Self.quotaKey, success: true)
+            finishRefresh()
+            return
+        }
+        checking = true
         DispatchQueue.global(qos: .utility).async {
             let result = try? requestAgyQuotas()
             DispatchQueue.main.async {
                 self.checking = false
+                guard !self.localOnly else { return }
                 if let result {
                     self.weekly = result
                     UserDefaults.standard.set(try? JSONEncoder().encode(result), forKey: "agyWeekly")
@@ -215,8 +324,9 @@ struct DayPoint: Identifiable {
         fetching = true
         if channels.count == Channel.allCases.count { lastFetch = Date() }
         let backup = useBackup
-        Task {
+        feedTask = Task {
             let result = await FeedClient.fetch(channels, backup: backup)
+            guard !Task.isCancelled else { return }
             fetching = false
             useBackup = !result.failed.isEmpty && !backup
             for channel in channels {
@@ -227,12 +337,13 @@ struct DayPoint: Identifiable {
                 UserDefaults.standard.set(lastFeedSuccess, forKey: "feedDate")
             }
             inbox.update(result.posts, now: Date())
-            if page == .inbox && !offline { openInbox() } else { saveInbox() }
+            if page == .inbox { openInbox() } else { saveInbox() }
             finishRefresh()
         }
     }
 
     func reconnect() {
+        guard !localOnly else { return }
         retry?.cancel()
         retry = nil
         if !checking && connection.attempts[Self.quotaKey] != nil { fetchQuota() }
@@ -245,7 +356,7 @@ struct DayPoint: Identifiable {
         guard !inFlight else { return }
         retry?.cancel()
         guard connection.highest > 0 else { return }
-        let delay: UInt64 = offline ? 60 : 15
+        let delay: UInt64 = connection.blocked.isEmpty ? 15 : 60
         retry = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) }
             catch { return }
