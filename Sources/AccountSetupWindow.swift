@@ -40,6 +40,7 @@ import ServiceManagement
 
     func windowDidBecomeKey(_ notification: Notification) {
         model.service = SMAppService.mainApp.status
+        setup.returnedFromTerminal()
     }
 
     func windowWillClose(_ notification: Notification) {

@@ -1,15 +1,23 @@
 import Foundation
 import Darwin
 
-enum AccountProvider: CaseIterable, Hashable, Sendable {
-    case codex, agy
+enum AccountProvider: String, CaseIterable, Hashable, Sendable {
+    case codex, agy, claude, opencode
+
+    var loginArguments: [String] {
+        switch self {
+        case .claude, .opencode: return ["auth", "login"]
+        case .codex, .agy: return ["login"]
+        }
+    }
 }
 
 enum AccountLoginResult: Equatable, Sendable {
-    case signedIn, signedOut, unavailable, failed, timedOut, cancelled
+    case signedIn, signedOut, unavailable, failed, timedOut, cancelled, providers(Int)
 }
 
-/// Runs only the caller-provided local CLI, with fixed arguments and no output capture.
+/// Fixed commands only. Discard login output. For OpenCode, decode a bounded
+/// list of configured providers in memory and return only the distinct count.
 enum AccountLogin {
     private static let safePath = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 
@@ -34,7 +42,8 @@ enum AccountLogin {
 
     private enum ProcessOutcome {
         case exited(status: Int32, reason: Process.TerminationReason)
-        case launchFailed
+        case failed
+        case providers(Int)
         case cancelled
         case timedOut
     }
@@ -75,7 +84,13 @@ enum AccountLogin {
         guard let executable = usableExecutable(executable) else { return .unavailable }
         if let stopped = stopReason(deadline: deadline, cancellation: cancellation) { return stopped }
 
-        let environment = childEnvironment()
+        // Its interactive provider picker must have a real terminal.
+        if provider == .opencode && signIn { return .failed }
+        var environment = childEnvironment()
+        if provider == .opencode {
+            environment["OPENCODE_DISABLE_MODELS_FETCH"] = "true"
+            environment["OPENCODE_DISABLE_AUTOUPDATE"] = "true"
+        }
         let fm = FileManager.default
         let work = fm.temporaryDirectory.appendingPathComponent("TokenBar-AccountLogin-\(UUID().uuidString)",
                                                                 isDirectory: true)
@@ -90,13 +105,13 @@ enum AccountLogin {
         defer { try? fm.removeItem(at: work) }
 
         if signIn {
-            let login = runProcess(executable: executable, arguments: ["login"],
+            let login = runProcess(executable: executable, arguments: provider.loginArguments,
                                    environment: environment, workDirectory: work,
                                    deadline: deadline, cancellation: cancellation)
             switch login {
             case .cancelled: return .cancelled
             case .timedOut: return .timedOut
-            case .launchFailed: return .failed
+            case .failed, .providers: return .failed
             case .exited(let status, let reason):
                 switch (reason, status) {
                 case (.exit, 0): break
@@ -108,7 +123,8 @@ enum AccountLogin {
 
         let check = runProcess(executable: executable, arguments: statusArguments(provider),
                                environment: environment, workDirectory: work,
-                               deadline: deadline, cancellation: cancellation)
+                               deadline: deadline, cancellation: cancellation,
+                               countProviders: provider == .opencode)
         return statusResult(check)
     }
 
@@ -116,6 +132,8 @@ enum AccountLogin {
         switch provider {
         case .codex: return ["login", "status"]
         case .agy: return ["login", "--status"]
+        case .claude: return ["auth", "status"]
+        case .opencode: return ["--standalone", "auth", "list", "--format", "json"]
         }
     }
 
@@ -146,7 +164,7 @@ enum AccountLogin {
 
     private static func runProcess(executable: URL, arguments: [String], environment: [String: String],
                                    workDirectory: URL, deadline: TimeInterval,
-                                   cancellation: CancellationFlag) -> ProcessOutcome {
+                                   cancellation: CancellationFlag, countProviders: Bool = false) -> ProcessOutcome {
         if let stopped = stopReason(deadline: deadline, cancellation: cancellation) {
             return stopped == .cancelled ? .cancelled : .timedOut
         }
@@ -157,7 +175,9 @@ enum AccountLogin {
         process.environment = environment
         process.currentDirectoryURL = workDirectory
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
+        let report = countProviders ? Pipe() : nil
+        if let report { process.standardOutput = report }
+        else { process.standardOutput = FileHandle.nullDevice }
         process.standardError = FileHandle.nullDevice
         // If the OS delays termination past our cleanup deadline, leave the
         // helper registered until Foundation actually reaps it.
@@ -168,7 +188,18 @@ enum AccountLogin {
         do {
             try ManagedSubprocesses.run(process)
         } catch {
-            return .launchFailed
+            return .failed
+        }
+
+        var count: Int?
+        if let report {
+            // Drain while the child runs, so a full pipe cannot block its exit.
+            count = providerCount(report, deadline: deadline, cancellation: cancellation)
+            if count == nil {
+                stopProcess(process)
+                if cancellation.isCancelled { return .cancelled }
+                return ProcessInfo.processInfo.systemUptime >= deadline ? .timedOut : .failed
+            }
         }
 
         // Both commands consume exactly one termination signal on success. Don't
@@ -180,7 +211,38 @@ enum AccountLogin {
             stopProcess(process)
             return cancellation.isCancelled ? .cancelled : .timedOut
         }
+        if let count {
+            return process.terminationReason == .exit && process.terminationStatus == 0 ? .providers(count) : .failed
+        }
         return .exited(status: process.terminationStatus, reason: process.terminationReason)
+    }
+
+    private static func providerCount(_ pipe: Pipe, deadline: TimeInterval,
+                                      cancellation: CancellationFlag) -> Int? {
+        struct Integration: Decodable {
+            struct Connection: Decodable { let type: String }
+            let id: String
+            let connections: [Connection]
+        }
+        let handle = pipe.fileHandleForReading
+        defer { try? handle.close() }
+        var input = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        var bytes = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        while stopReason(deadline: deadline, cancellation: cancellation) == nil {
+            let ready = poll(&input, 1, 50)
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            guard ready > 0, input.revents & Int16(POLLIN | POLLHUP) != 0 else { return nil }
+            let size = Darwin.read(input.fd, &buffer, buffer.count)
+            if size < 0 && errno == EINTR { continue }
+            guard size >= 0, bytes.count + size <= 256 * 1024 else { return nil }
+            if size == 0 {
+                guard let integrations = try? JSONDecoder().decode([Integration].self, from: bytes) else { return nil }
+                return Set(integrations.filter { !$0.id.isEmpty && !$0.connections.isEmpty }.map(\.id)).count
+            }
+            bytes.append(contentsOf: buffer.prefix(size))
+        }
+        return nil
     }
 
     private static func stopProcess(_ process: Process) {
@@ -207,9 +269,10 @@ enum AccountLogin {
 
     private static func statusResult(_ outcome: ProcessOutcome) -> AccountLoginResult {
         switch outcome {
+        case .providers(let count): return .providers(count)
         case .cancelled: return .cancelled
         case .timedOut: return .timedOut
-        case .launchFailed: return .failed
+        case .failed: return .failed
         case .exited(let status, let reason):
             switch (reason, status) {
             case (.exit, 0): return .signedIn

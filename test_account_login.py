@@ -9,9 +9,9 @@ import unittest
 
 MISSING = """
 import Foundation
-enum AccountProvider: CaseIterable, Hashable, Sendable { case codex, agy }
+enum AccountProvider: String, CaseIterable, Hashable, Sendable { case codex, agy, claude, opencode }
 enum AccountLoginResult: Equatable, Sendable {
-    case signedIn, signedOut, unavailable, failed, timedOut, cancelled
+    case signedIn, signedOut, unavailable, failed, timedOut, cancelled, providers(Int)
 }
 enum AccountLogin {
     static func run(_ provider: AccountProvider, executable: URL?, signIn: Bool = false,
@@ -24,7 +24,7 @@ import json, os, signal, stat, sys, time
 from pathlib import Path
 
 root = Path(sys.argv[0]).parent
-login = sys.argv[1:] == ['login']
+login = sys.argv[1:] in (['login'], ['auth', 'login'])
 action = json.loads((root / 'plan').read_text())[0 if login else 1]
 if action == 'hang':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -37,7 +37,10 @@ with (root / 'calls').open('a') as log:
         path=os.environ.get('PATH', ''),
         leaked=any(k in os.environ for k in ['OPENAI_API_KEY', 'TOKENBAR_PRIVATE', 'BROWSER'])
     )), file=log)
-print('synthetic-output', flush=True)
+if sys.argv[1:] == ['--standalone', 'auth', 'list', '--format', 'json']:
+    print((root / 'report').read_text(), flush=True)
+else:
+    print('synthetic-output', flush=True)
 print('synthetic-error', file=sys.stderr, flush=True)
 if action == 'hang':
     (root / 'ready').touch()
@@ -50,7 +53,7 @@ else:
     sys.exit(action)
 """
 
-STATUS = {'codex': ['login', 'status'], 'agy': ['login', '--status']}
+STATUS = {'codex': ['login', 'status'], 'agy': ['login', '--status'], 'claude': ['auth', 'status']}
 
 
 class AccountLoginTests(unittest.TestCase):
@@ -67,7 +70,7 @@ class AccountLoginTests(unittest.TestCase):
                         'Tests/AccountLoginChecks.swift', '-o', cls.binary], check=True)
 
     def attempt(self, provider, expected, calls, mode='check', plan=(0, 0), timeout=5,
-                kind='valid'):
+                kind='valid', report='[]'):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             home, tmp = root / 'home', root / 'tmp'
@@ -78,6 +81,7 @@ class AccountLoginTests(unittest.TestCase):
             sibling.write_text('#!/usr/bin/python3 -I\nimport time\ntime.sleep(12)\n')
             sibling.chmod(0o700)
             (root / 'plan').write_text(json.dumps(plan))
+            (root / 'report').write_text(report)
             if kind == 'directory':
                 fake.mkdir()
             elif kind != 'missing':
@@ -98,7 +102,7 @@ class AccountLoginTests(unittest.TestCase):
             for record in records:
                 with self.assertRaises(ProcessLookupError):
                     os.kill(record['pid'], 0)
-                self.assertEqual(record['null'], [True] * 3)
+                self.assertEqual(record['null'], [True, provider != 'opencode', True])
                 self.assertFalse(record['leaked'])
                 self.assertEqual(Path(record['home']).resolve(), home)
                 self.assertEqual(Path(record['tmp']).resolve(), tmp)
@@ -120,7 +124,8 @@ class AccountLoginTests(unittest.TestCase):
         for provider, status in STATUS.items():
             for code, expected in [(0, 'signedIn'), (1, 'signedOut'), (3, 'failed')]:
                 with self.subTest(provider=provider, code=code):
-                    self.attempt(provider, expected, [['login'], status], 'login', (0, code))
+                    login = ['auth', 'login'] if provider == 'claude' else ['login']
+                    self.attempt(provider, expected, [login, status], 'login', (0, code))
 
     def test_login_failure_skips_verification(self):
         for code in [1, 7, 'signal']:
@@ -144,3 +149,28 @@ class AccountLoginTests(unittest.TestCase):
     def test_login_and_verification_share_one_deadline(self):
         self.attempt('agy', 'timedOut', [['login'], STATUS['agy']], 'login',
                      ('slow', 'slow'), timeout=2.2)
+
+    def test_claude_failed_login_does_not_check(self):
+        self.attempt('claude', 'failed', [['auth', 'login']], 'login', (1, 0))
+
+    def test_opencode_only_counts_distinct_connected_providers(self):
+        check = [['--standalone', 'auth', 'list', '--format', 'json']]
+        report = json.dumps([
+            dict(id='gateway', connections=[dict(type='api', label='private')] * 2),
+            dict(id='gateway', connections=[dict(type='key')]),
+            dict(id='empty', connections=[]),
+            dict(id='alt', connections=[dict(type='oauth', label='private')])
+        ])
+        self.attempt('opencode', 'providers=2', check, report=report)
+        self.attempt('opencode', 'providers=0', check)
+
+    def test_opencode_unknown_status_is_never_login_success(self):
+        check = [['--standalone', 'auth', 'list', '--format', 'json']]
+        for report in ['invalid', '{}', '[{}]', ' ' * 300000 + '[]']:
+            self.attempt('opencode', 'failed', check, report=report)
+        self.attempt('opencode', 'failed', check, plan=(0, 1))
+        self.attempt('opencode', 'failed', [], 'login')
+
+    def test_opencode_listing_observes_deadline_with_pipe_open(self):
+        check = [['--standalone', 'auth', 'list', '--format', 'json']]
+        self.attempt('opencode', 'timedOut', check, mode='timeout', plan=(0, 'hang'), timeout=1.5)

@@ -46,6 +46,9 @@ private actor SimulatedCLI {
         precondition(!SetupPreferences.needsWelcome(defaults))
         precondition(AccountProvider.codex.installGuide.host == "developers.openai.com")
         precondition(AccountProvider.agy.installGuide.host == "antigravity.google")
+        precondition(AccountProvider.claude.installGuide.host == "code.claude.com")
+        precondition(AccountProvider.opencode.installGuide.host == "opencode.ai")
+        precondition(AccountProvider.claude.loginCommand == "claude auth login")
         // A remote file URL must never be reduced to the same local path.
         let fake = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try "#!/bin/sh\nexit 0\n".write(to: fake, atomically: true, encoding: .utf8)
@@ -58,13 +61,19 @@ private actor SimulatedCLI {
 
         let cli = SimulatedCLI()
         var installed: Set<AccountProvider> = [.codex]
+        var launches = 0
         let setup = AccountSetup(locate: { provider in
             installed.contains(provider) ? URL(fileURLWithPath: "/synthetic/" + provider.tool) : nil
+        }, openTerminal: { url in
+            precondition(url.lastPathComponent == "opencode")
+            launches += 1
+            return launches == 1
         }, run: { await cli.run($0, executable: $1, signIn: $2, timeout: $3) })
 
         setup.check(localOnly: true)
         setup.signIn(.codex)
-        precondition(setup.states == [.codex: .paused, .agy: .paused])
+        setup.signIn(.opencode)
+        precondition(launches == 0 && AccountProvider.allCases.allSatisfy { setup.states[$0] == .paused })
         setup.check(localOnly: false)
         setup.signIn(.agy)
         try await until { setup.states[.codex] == .ready(.signedOut) }
@@ -74,7 +83,8 @@ private actor SimulatedCLI {
 
         installed.insert(.agy)
         setup.check(localOnly: false)
-        try await until { setup.states == [.codex: .ready(.signedOut), .agy: .ready(.signedOut)] }
+        try await until { setup.states == [.codex: .ready(.signedOut), .agy: .ready(.signedOut),
+                                         .claude: .ready(.unavailable), .opencode: .ready(.unavailable)] }
         setup.signIn(.codex)
         setup.signIn(.codex)
         setup.signIn(.agy)
@@ -105,5 +115,27 @@ private actor SimulatedCLI {
         await cli.complete(.signedIn)
         try await Task.sleep(nanoseconds: 20_000_000)
         precondition(setup.states.isEmpty && !setup.signingIn)
+
+        installed = [.claude, .opencode]
+        setup.check(localOnly: false)
+        try await until { setup.states[.claude] == .ready(.signedOut) && setup.states[.opencode] == .ready(.signedOut) }
+        setup.signIn(.claude)
+        setup.signIn(.opencode)
+        try await until { await cli.pending != nil }
+        precondition(launches == 0)
+        await cli.complete(.signedIn)
+        try await until { setup.states[.claude] == .ready(.signedIn) }
+        setup.signIn(.opencode)
+        setup.signIn(.opencode)
+        try await until { setup.states[.opencode] == .terminal }
+        precondition(launches == 1 && !setup.signingIn)
+        setup.returnedFromTerminal()
+        try await until { setup.states[.opencode] == .ready(.signedOut) }
+        let allCalls = await cli.calls
+        precondition(allCalls.filter { $0 == "opencode status" }.count == 2)
+        precondition(!allCalls.contains("opencode login"))
+        setup.signIn(.opencode)
+        try await until { setup.states[.opencode] == .ready(.failed) }
+        setup.stop()
     }
 }

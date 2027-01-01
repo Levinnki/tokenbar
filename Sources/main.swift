@@ -67,14 +67,15 @@ import UserNotifications
 
     private func presentAccounts(firstRun: Bool = false, fromPanel: Bool = false) {
         if let setupWindow { setupWindow.present(); return }
-        let setup = AccountSetup { provider in
+        let setup = AccountSetup(locate: { provider in
             switch provider {
             case .codex: return LunaClient.executable
+            case .claude, .opencode: return ConnectionLauncher.executable(provider)
             case .agy:
                 let url = agyExecutable
                 return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
             }
-        }
+        }, openTerminal: { await ConnectionLauncher.openPicker($0) })
         setupWindow = AccountSetupWindow(model: model, firstRun: firstRun, setup: setup) { [weak self] choice in
             guard let self else { return }
             self.setupWindow = nil

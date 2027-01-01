@@ -2,11 +2,43 @@ import AppKit
 import SwiftUI
 import ServiceManagement
 
+private extension AccountProvider {
+    var heading: String {
+        switch self {
+        case .codex: return "OpenAI · Codex"
+        case .agy: return "Google · Antigravity"
+        case .claude: return "Anthropic · Claude Code"
+        case .opencode: return "OpenCode · 供应商"
+        }
+    }
+    var mark: Flock.Mark {
+        switch self {
+        case .codex: return .openAI
+        case .agy: return .agy
+        case .claude: return .claude
+        case .opencode: return .neutral
+        }
+    }
+    var explanation: String {
+        switch self {
+        case .codex: return "查看本机用量和最近一次额度快照。"
+        case .agy: return "查看本机用量和 AGY 在线额度。"
+        case .claude: return "统计本机 Claude Code 会话用量。"
+        case .opencode: return "连接模型供应商或自定义网关。"
+        }
+    }
+}
+
+private typealias SetupState<Value> = SwiftUI.State<Value>
+
 struct AccountSetupView: View {
     @ObservedObject var model: Dashboard
     @ObservedObject var setup: AccountSetup
     let firstRun: Bool
     let finish: (_ localOnly: Bool) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @SetupState private var hovered: AccountProvider?
+    @SetupState private var hoverDate = Date()
     @Environment(\.colorScheme) private var system
 
     private var p: Palette {
@@ -14,24 +46,24 @@ struct AccountSetupView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 17) {
+        VStack(alignment: .leading, spacing: 13) {
             HStack {
                 Text("[=] TOKENBAR").font(mono(14, .heavy)).tracking(0.8)
                 Spacer()
                 if !model.localOnly {
                     Button("[ 重新检测 ]") { setup.check(localOnly: model.localOnly) }
                         .disabled(setup.signingIn).foregroundStyle(p.soft)
-                        .help("安装工具或在终端登录后，重新检查两个账号")
+                        .help("检查四个工具的安装、登录和连接状态")
                 }
             }
             VStack(alignment: .leading, spacing: 7) {
                 Text(firstRun ? "欢迎使用 TokenBar" : "账号与权限").font(mono(23, .bold))
-                Text("登录时请在浏览器确认授权。凭据由官方工具管理，TokenBar 不接收密码。")
+                Text("请在浏览器或终端完成授权。凭据由各工具管理，TokenBar 不接收密码。")
                     .font(mono(12)).foregroundStyle(p.soft).fixedSize(horizontal: false, vertical: true)
             }
             divider("01", "连接账号", "可选")
-            VStack(spacing: 8) {
-                ForEach([AccountProvider.codex, .agy], id: \.self) { item in
+            VStack(spacing: 6) {
+                ForEach(AccountProvider.allCases, id: \.self) { item in
                     provider(item)
                 }
             }
@@ -40,10 +72,10 @@ struct AccountSetupView: View {
                     Text("仅本机模式已暂停账号检测和登录。").font(mono(11)).foregroundStyle(p.soft)
                     Spacer()
                     if !firstRun {
-                        Button("[ 关闭仅本机模式 ]") {
+                        Button("[ 开启在线模式 ]") {
                             model.localOnly = false
                             setup.check(localOnly: false)
-                        }.help("恢复账号检测、AGY 额度查询、X 公告和动画")
+                        }.help("恢复账号检测、AGY 额度查询和 X 公告")
                     }
                 }
             }
@@ -68,9 +100,9 @@ struct AccountSetupView: View {
                 .font(mono(11.5)).lineSpacing(2).foregroundStyle(p.soft).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 12) {
                 if setup.signingIn {
-                    Text("请在浏览器中授权，完成后会自动检测。").foregroundStyle(p.soft)
+                    Text(setup.states[.opencode] == .waiting ? "正在打开终端…" : "请在浏览器中授权，完成后会自动检测。").foregroundStyle(p.soft)
                 } else if firstRun && !model.localOnly {
-                    Button("仅本机使用") { finish(true) }.help("跳过登录，暂停在线查询和动画")
+                    Button("仅本机使用") { finish(true) }.help("跳过登录，暂停在线查询")
                 } else {
                     Text("从菜单栏 [=] → 设置可再次打开").font(mono(11)).foregroundStyle(p.soft)
                 }
@@ -83,7 +115,7 @@ struct AccountSetupView: View {
             }
         }
         .buttonStyle(.plain).font(mono(12, .medium)).foregroundStyle(p.ink)
-        .padding(.horizontal, 24).padding(.vertical, 22).frame(width: 506)
+        .padding(.horizontal, 22).padding(.vertical, 18).frame(width: 516)
         .fixedSize(horizontal: false, vertical: true).background(p.base)
         .environment(\.colorScheme, p.night ? .dark : .light)
     }
@@ -100,11 +132,12 @@ struct AccountSetupView: View {
     private func provider(_ item: AccountProvider) -> some View {
         let state = setup.states[item] ?? .checking
         return HStack(spacing: 11) {
-            FlockView(palette: p, opened: nil, motion: false, marks: [item == .codex ? .openAI : .agy])
+            FlockView(palette: p, opened: hovered == item ? hoverDate : nil,
+                      motion: !reduceMotion, marks: [item.mark])
                 .scaleEffect(0.24).frame(width: 44, height: 40)
                 .allowsHitTesting(false).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
-                Text(item == .codex ? "OpenAI · Codex" : "Google · Antigravity")
+                Text(item.heading)
                     .font(mono(13, .bold))
                 Text(detail(item, state)).font(mono(11)).foregroundStyle(p.soft)
                     .lineLimit(2).minimumScaleFactor(0.9).fixedSize(horizontal: false, vertical: true)
@@ -112,23 +145,32 @@ struct AccountSetupView: View {
             Spacer(minLength: 0)
             action(item, state)
         }
-        .padding(.horizontal, 12).frame(height: 70)
+        .padding(.horizontal, 12).frame(height: 59)
         .background(p.tint)
+        .onHover { inside in
+            if inside { hoverDate = Date(); hovered = item }
+            else if hovered == item { hovered = nil }
+        }
     }
 
     private func detail(_ item: AccountProvider, _ state: AccountSetup.State) -> String {
         switch state {
-        case .checking: return "检查本机登录状态…"
-        case .paused: return "仅本机模式"
-        case .waiting: return "浏览器没打开？取消后在终端运行 " + item.tool + " login"
+        case .checking: return item == .opencode ? "检查供应商连接…" : "检查本机登录状态…"
+        case .paused: return item.explanation
+        case .terminal: return "在终端选择供应商，完成后回到这里。"
+        case .waiting:
+            if item == .opencode { return "请在终端内选择供应商并授权。" }
+            return "浏览器没打开？取消后运行 " + item.loginCommand
         case .ready(.unavailable):
-            return (item == .codex ? "请先安装 Codex CLI" : "请先安装 Antigravity CLI") + "，再点重新检测。"
+            return "未找到 " + item.tool + "，安装后点重新检测。"
         case .ready(.failed), .ready(.timedOut):
-            return (state == .ready(.timedOut) ? "已超时" : "未能确认") + "，可在终端运行 " + item.tool + " login"
+            if item == .opencode { return "未能确认连接，可在 OpenCode 输入 /connect" }
+            return (state == .ready(.timedOut) ? "已超时" : "未能确认") + "，可运行 " + item.loginCommand
         case .ready(.cancelled): return "已取消，可重新登录。"
         case .ready(.signedOut): return "未登录 · 点击右侧按钮打开浏览器。"
-        case .ready(.signedIn):
-            return item == .codex ? "用过 Codex 后可查看本机额度快照。" : "通过 AGY 查询当前账号额度。"
+        case .ready(.signedIn): return item.explanation
+        case .ready(.providers(let count)):
+            return count == 0 ? "未检测到连接 · 在终端选择供应商。" : "检测到 \(count) 个供应商 · 在终端添加连接。"
         }
     }
 
@@ -136,17 +178,22 @@ struct AccountSetupView: View {
         switch state {
         case .paused: Text("[ 已暂停 ]").foregroundStyle(p.soft)
         case .checking: ProgressView().controlSize(.small)
-        case .waiting: Button("[ 取消 ]") { setup.cancel(item) }
+        case .waiting:
+            if item == .opencode { ProgressView().controlSize(.small) }
+            else { Button("[ 取消 ]") { setup.cancel(item) } }
+        case .terminal:
+            Button("[ 重新检测 ]") { setup.returnedFromTerminal() }.disabled(setup.signingIn)
         case .ready(.signedIn): Text("[✓] 已登录").font(mono(12, .bold))
         case .ready(.unavailable):
             Button("[ 安装指南 ↗ ]") { NSWorkspace.shared.open(item.installGuide) }
                 .help("打开官方安装说明，完成后点重新检测")
         default:
             Button { setup.signIn(item) } label: {
-                Text("登录 " + item.name + " ↗").font(mono(11.5, .bold))
+                Text(item == .opencode ? "连接供应商 ↗" : "登录 " + item.name + " ↗").font(mono(11.5, .bold))
                     .padding(.horizontal, 10).frame(height: 29)
                     .background(p.base).overlay(Rectangle().stroke(p.line))
             }.disabled(setup.signingIn).opacity(setup.signingIn ? 0.5 : 1)
+            .help(item == .opencode ? "打开系统终端运行 opencode auth login，由 OpenCode 处理凭据" : item.loginCommand)
         }
     }
 

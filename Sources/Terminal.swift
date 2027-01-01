@@ -171,7 +171,6 @@ struct DashboardView: View {
     }
     private var history: Bool { model.selected != nil }
 
-    private var still: Bool { reduceMotion || model.localOnly }
 
     var body: some View {
         panel.background(p.base)
@@ -234,8 +233,8 @@ struct DashboardView: View {
     private var top: some View {
         HStack(spacing: 4) {
             if model.page == .usage {
-                TimelineView(.periodic(from: .now, by: still || model.panelOpened == nil ? 3600 : 0.75)) { context in
-                    Text(logoFrame(Int(context.date.timeIntervalSince1970 / 0.75), reducedMotion: still))
+                TimelineView(.periodic(from: .now, by: reduceMotion || model.panelOpened == nil ? 3600 : 0.75)) { context in
+                    Text(logoFrame(Int(context.date.timeIntervalSince1970 / 0.75), reducedMotion: reduceMotion))
                         .font(mono(15,.bold)).foregroundStyle(p.ink).accessibilityHidden(true)
                 }
                 Text("TOKENBAR").tracking(1.25).font(mono(15, .heavy))
@@ -289,7 +288,7 @@ struct DashboardView: View {
                 }.frame(width:162, alignment:.leading)
                 Spacer(minLength: 0)
                 FlockView(palette: p, opened:model.panelOpened,
-                          motion: !still, marks: Flock.Mark.rotation(model.details))
+                          motion: !reduceMotion, marks: Flock.Mark.rotation(model.details))
                     .id(model.selected)
             }
             UsageChart(chart: model.chart, model: model,
@@ -539,7 +538,7 @@ struct DashboardView: View {
             reminderOptions
             section("服务来源", "PROVIDERS", mark:"++")
             Button("[ 账号与权限 › ]") { model.showAccountSetup?() }
-                .buttonStyle(.plain).help("登录 OpenAI 或 Google，设置重置提醒与登录项")
+                .buttonStyle(.plain).help("登录 OpenAI、Google、Claude 或连接 OpenCode 供应商")
             HStack {
                 Button("[ 管理来源与月预算 › ]") { model.open(.services) }
                 Spacer()
@@ -591,7 +590,7 @@ struct DashboardView: View {
             Picker("外观", selection: $model.theme) {
                 ForEach(Dashboard.Theme.allCases, id:\.self) { theme in Text(theme.rawValue).tag(theme) }
             }.labelsHidden().pickerStyle(.segmented)
-            option("仅本机模式（暂停 AGY 查询、公告和动画）", $model.localOnly)
+            option("仅本机模式（暂停账号检测、额度查询和公告）", $model.localOnly)
             option("菜单栏显示今日用量", $model.showTotal)
             option("菜单栏显示 Codex 剩余额度", $model.showCodex)
             option("登录 Mac 时自动启动", Binding(get: { model.service == .enabled || model.service == .requiresApproval },

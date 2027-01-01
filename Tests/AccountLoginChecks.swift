@@ -3,7 +3,7 @@ import Foundation
 @main struct AccountLoginChecks {
     @MainActor static func main() async throws {
         let args = CommandLine.arguments
-        let provider: AccountProvider = args[1] == "codex" ? .codex : .agy
+        let provider = AccountProvider(rawValue: args[1])!
         let executable = args[2] == "nil" ? nil : URL(fileURLWithPath: args[2])
         let mode = args[3]
         let timeout = Double(args[4])!
@@ -50,6 +50,7 @@ import Foundation
         switch result {
         case .signedIn: print("signedIn")
         case .signedOut: print("signedOut")
+        case .providers(let count): print("providers=\(count)")
         case .unavailable: print("unavailable")
         case .failed: print("failed")
         case .timedOut: print("timedOut")
