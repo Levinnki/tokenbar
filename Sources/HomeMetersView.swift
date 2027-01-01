@@ -64,13 +64,17 @@ struct HomeMetersView: View {
             HStack(spacing: 3) {
                 Text(group.service.name).font(mono(11, .semibold))
                     .lineLimit(1).truncationMode(.middle).minimumScaleFactor(0.8)
-                if group.usingCachedAGY && !group.quotas.isEmpty {
+                if group.usingCachedAGY && !group.quotas.isEmpty && (!model.agySignedOut || model.localOnly) {
                     Text("缓存").font(mono(9)).foregroundStyle(p.soft).fixedSize()
                 }
             }
             .frame(width: 74, height: 16, alignment: .leading)
             .help(group.service.name + " · " + group.service.id.keyLabel)
-            if let placeholder = group.subscriptionPlaceholder {
+            if group.service.id == .agy && model.agySignedOut && !model.localOnly {
+                Button("[ 登录 Google 查看额度 › ]") { model.showAccountSetup?() }
+                    .buttonStyle(.plain).font(mono(11)).foregroundStyle(p.soft)
+                    .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
+            } else if let placeholder = group.subscriptionPlaceholder {
                 Text(placeholder).font(mono(11)).foregroundStyle(p.soft)
                     .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
             } else {

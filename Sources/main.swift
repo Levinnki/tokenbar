@@ -8,8 +8,10 @@ import UserNotifications
     private let popover = NSPopover()
     private var status: NSStatusItem!
     private var timer: Timer?
+    private var setupWindow: AccountSetupWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let welcome = SetupPreferences.needsWelcome(.standard)
         UNUserNotificationCenter.current().delegate = self
         if CommandLine.arguments.contains("--local-only") { model.localOnly = true }
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -26,22 +28,70 @@ import UserNotifications
         host.sizingOptions = [.preferredContentSize]
         popover.contentViewController = host
         model.updateStatus = { [weak self] in self?.displayStatus() }
+        model.showAccountSetup = { [weak self] in self?.presentAccounts(fromPanel: true) }
         if CommandLine.arguments.contains("--enable-login"),
            [.notRegistered, .notFound].contains(SMAppService.mainApp.status) {
             model.launchAtLogin(true)
         }
         displayStatus()
+        if welcome {
+            UserDefaults.standard.set(false, forKey: SetupPreferences.key)
+            presentAccounts(firstRun: true)
+        } else {
+            startMonitoring()
+        }
+    }
+
+    private var startWithTxray: Bool {
+        CommandLine.arguments.contains("--txray") || CommandLine.arguments.contains("--txray-test")
+    }
+
+    private func startMonitoring() {
+        guard timer == nil else { return }
         model.refresh()
         timer = Timer.scheduledTimer(timeInterval: 60, target: self, selector: #selector(tick),
                                      userInfo: nil, repeats: true)
         timer?.tolerance = 4
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reload),
                          name: NSWorkspace.didWakeNotification, object: nil)
-        if CommandLine.arguments.contains("--txray") || CommandLine.arguments.contains("--txray-test") {
+        if startWithTxray {
             DispatchQueue.main.async {
                 self.showPanel(txray: true, test: CommandLine.arguments.contains("--txray-test"))
             }
         }
+    }
+
+    @objc private func openAccounts() {
+        DispatchQueue.main.async { self.presentAccounts() }
+    }
+
+    private func presentAccounts(firstRun: Bool = false, fromPanel: Bool = false) {
+        if let setupWindow { setupWindow.present(); return }
+        let setup = AccountSetup { provider in
+            switch provider {
+            case .codex: return LunaClient.executable
+            case .agy:
+                let url = agyExecutable
+                return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
+            }
+        }
+        setupWindow = AccountSetupWindow(model: model, firstRun: firstRun, setup: setup) { [weak self] choice in
+            guard let self else { return }
+            self.setupWindow = nil
+            if firstRun {
+                // Closing the welcome window without choosing online access stays offline.
+                self.model.localOnly = choice ?? true
+                UserDefaults.standard.set(true, forKey: SetupPreferences.key)
+                self.startMonitoring()
+            } else if choice != nil {
+                self.model.refresh(manual: true)
+            }
+            if fromPanel || (firstRun && choice != nil && !self.startWithTxray) {
+                DispatchQueue.main.async { self.showPanel(resuming: fromPanel) }
+            }
+        }
+        if popover.isShown { popover.performClose(nil) }
+        setupWindow?.present()
     }
 
     func applicationWillTerminate(_ notification: Notification) { ManagedSubprocesses.shutdown() }
@@ -104,14 +154,17 @@ import UserNotifications
 
     func popoverDidClose(_ notification: Notification) {
         model.panelOpened = nil
-        model.resetNavigation()
+        if setupWindow == nil { model.resetNavigation() }
     }
 
-    private func showPanel(txray: Bool = false, test: Bool = false) {
+    private func showPanel(txray: Bool = false, test: Bool = false, resuming: Bool = false) {
+        if let setupWindow { setupWindow.present(); return }
         guard let button = status.button else { return }
-        model.resetNavigation()
-        if txray { model.openTxray(test: test) }
-        model.selected = nil
+        if !resuming {
+            model.resetNavigation()
+            if txray { model.openTxray(test: test) }
+            model.selected = nil
+        }
         model.panelOpened = Date()
         if Date().timeIntervalSince(model.readout?.updated ?? .distantPast) > 5 { model.refresh() }
         NSApp.activate(ignoringOtherApps: true)
@@ -120,10 +173,12 @@ import UserNotifications
     }
 
     @objc func toggle() {
+        if let setupWindow { setupWindow.present(); return }
         if NSApp.currentEvent?.type == .rightMouseUp, let button = status.button {
             popover.performClose(nil)
             let menu = NSMenu()
             menu.addItem(withTitle: "刷新用量", action: #selector(reload), keyEquivalent: "r").target = self
+            menu.addItem(withTitle: "账号与权限…", action: #selector(openAccounts), keyEquivalent: "").target = self
             let local = menu.addItem(withTitle: "仅本机模式", action: #selector(toggleLocalOnly), keyEquivalent: "")
             local.target = self
             local.state = model.localOnly ? .on : .off

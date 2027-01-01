@@ -108,6 +108,7 @@ struct DayPoint: Identifiable {
     var services: [UsageService] { catalog.list(discovered) }
     var hasUsage: Bool { !details.isEmpty }
     var updateStatus: (() -> Void)?
+    var showAccountSetup: (() -> Void)?
     private var lastCheck = Date.distantPast
     private let reader = MeterReader()
     private let queue = DispatchQueue(label: "TokenBar.usage", qos: .utility)
@@ -302,7 +303,8 @@ struct DayPoint: Identifiable {
     }
 
     var feedFailed: Bool { Channel.allCases.contains { connection.attempts[$0.name] != nil } }
-    var usingCachedAGY: Bool { localOnly || !agyInstalled || connection.attempts[Self.quotaKey] != nil }
+    @Published private(set) var agySignedOut = false
+    var usingCachedAGY: Bool { localOnly || !agyInstalled || agySignedOut || connection.attempts[Self.quotaKey] != nil }
     var failedSources: String { connection.blocked.joined(separator: "、") }
     var inFlight: Bool { checking || fetching }
 
@@ -441,23 +443,30 @@ struct DayPoint: Identifiable {
         lastCheck = Date()
         agyInstalled = FileManager.default.isExecutableFile(atPath: agyExecutable.path)
         guard agyInstalled else {
+            agySignedOut = false
             connection.record(Self.quotaKey, success: true)
             finishRefresh()
             return
         }
         checking = true
-        DispatchQueue.global(qos: .utility).async {
-            let result = try? requestAgyQuotas()
-            DispatchQueue.main.async {
-                self.checking = false
-                guard !self.localOnly, self.catalog.subscribed(.agy) else { return }
-                if let result {
-                    self.weekly = result
-                    UserDefaults.standard.set(try? JSONEncoder().encode(result), forKey: "agyWeekly")
-                }
-                self.connection.record(Self.quotaKey, success: result != nil)
-                self.finishRefresh()
+        Task {
+            let result = await Task.detached(priority: .utility) { try? requestAgyQuotas() }.value
+            // Skipping Google login is valid. Only diagnose a failed query, so
+            // working accounts incur no additional process on normal refresh.
+            var signedOut = false
+            if result == nil, !localOnly, catalog.subscribed(.agy) {
+                let status = await AccountLogin.run(.agy, executable: agyExecutable, timeout: 8)
+                signedOut = status == .signedOut
             }
+            checking = false
+            guard !localOnly, catalog.subscribed(.agy) else { return }
+            agySignedOut = signedOut
+            if let result {
+                weekly = result
+                UserDefaults.standard.set(try? JSONEncoder().encode(result), forKey: "agyWeekly")
+            }
+            connection.record(Self.quotaKey, success: result != nil || signedOut)
+            finishRefresh()
         }
     }
 

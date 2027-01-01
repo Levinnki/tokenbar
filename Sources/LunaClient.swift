@@ -22,7 +22,9 @@ enum LunaClient {
     static var executable: URL? {
         let fm = FileManager.default
         return [fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/codex").path,
-                "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
+                "/opt/homebrew/bin/codex", "/usr/local/bin/codex",
+                fm.homeDirectoryForCurrentUser.appendingPathComponent(".codex/packages/standalone/current/bin/codex").path,
+                fm.homeDirectoryForCurrentUser.appendingPathComponent(".npm-global/bin/codex").path]
             .first(where: fm.isExecutableFile(atPath:)).map { URL(fileURLWithPath: $0) }
     }
 

@@ -343,7 +343,12 @@ func agyQuotas(_ data: Data, checked: Date, includeFiveHour: Bool = false) throw
     return quotas
 }
 
-let agyExecutable = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy")
+var agyExecutable: URL {
+    let fm = FileManager.default
+    let local = fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy")
+    return [local, URL(fileURLWithPath: "/opt/homebrew/bin/agy"), URL(fileURLWithPath: "/usr/local/bin/agy")]
+        .first { fm.isExecutableFile(atPath: $0.path) } ?? local
+}
 
 func requestAgyQuotas() throws -> [Quota] {
     let process = Process()

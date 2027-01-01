@@ -538,6 +538,8 @@ struct DashboardView: View {
             displayOptions
             reminderOptions
             section("服务来源", "PROVIDERS", mark:"++")
+            Button("[ 账号与权限 › ]") { model.showAccountSetup?() }
+                .buttonStyle(.plain).help("登录 OpenAI 或 Google，设置重置提醒与登录项")
             HStack {
                 Button("[ 管理来源与月预算 › ]") { model.open(.services) }
                 Spacer()
